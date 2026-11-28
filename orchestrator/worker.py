@@ -23,6 +23,7 @@ so recovery keeps working as long as any one worker is alive.
 Run with: python worker.py
 """
 
+import logging
 import threading
 import time
 
@@ -31,23 +32,25 @@ from rq import SimpleWorker
 import jobs
 import recovery
 from job_queue import QUEUE_NAME, redis_conn, task_queue
+from logging_setup import configure_logging
+
+log = logging.getLogger("worker")
 
 
 def sweep_forever():
     while True:
         try:
-            enqueued = recovery.run_sweep(task_queue)
-            if enqueued:
-                print(f"Recovery: enqueued {len(enqueued)} job(s) for another attempt: {', '.join(enqueued)}")
-        except Exception as e:  # keep sweeping through DB/Redis blips
-            print(f"Recovery sweep failed, will retry: {e}")
+            recovery.run_sweep(task_queue)  # logs each job it enqueues
+        except Exception:  # keep sweeping through DB/Redis blips
+            log.exception("recovery sweep failed; will retry")
         time.sleep(jobs.SWEEP_INTERVAL_SECONDS)
 
 
 if __name__ == "__main__":
+    configure_logging("worker")
     jobs.init_db()
     threading.Thread(target=sweep_forever, daemon=True, name="recovery-sweep").start()
 
     worker = SimpleWorker([task_queue], connection=redis_conn)
-    print(f"Worker started, listening on queue: {QUEUE_NAME}")
+    log.info("worker started", extra={"queue": QUEUE_NAME})
     worker.work()

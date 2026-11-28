@@ -7,20 +7,12 @@ the result was. This is the "who changed what, and when" record - the
 real version of the "IAM-like interface" from the original project idea.
 """
 
-import os
 import json
 import psycopg2
 import psycopg2.extras
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from db import get_conn
 
-DB_CONFIG = {
-    "host": os.environ.get("POSTGRES_HOST", "localhost"),
-    "port": os.environ.get("POSTGRES_PORT", "5432"),
-    "dbname": os.environ.get("POSTGRES_DB", "infra_automation"),
-    "user": os.environ.get("POSTGRES_USER", "infra"),
-    "password": os.environ.get("POSTGRES_PASSWORD", "infra_dev_password"),
-}
 
 
 def init_db():
@@ -38,15 +30,6 @@ def init_db():
                 )
             """)
         conn.commit()
-
-
-@contextmanager
-def get_conn():
-    conn = psycopg2.connect(**DB_CONFIG)
-    try:
-        yield conn
-    finally:
-        conn.close()
 
 
 def log_action(actor, action, device_id=None, details=None, result="success"):

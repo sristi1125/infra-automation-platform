@@ -25,11 +25,15 @@ immediately and counts as the device being reachable.
 """
 
 from abc import ABC, abstractmethod
+import logging
 import requests
 import time
+import metrics
 from circuit_breaker import circuit_breaker
-from cache import get_cached_status, set_cached_status
+from cache import get_cached_status, set_cached_status, invalidate_status
 from rate_limiter import allow_request as rate_limiter_allow
+
+log = logging.getLogger(__name__)
 
 
 class DeviceClient(ABC):
@@ -92,25 +96,40 @@ class SimulatorDeviceClient(DeviceClient):
         self.timeout = timeout
 
     def _request(self, method: str, path: str, device_id: str = None, max_retries: int = 3, **kwargs) -> dict:
+        # Fleet-wide calls (list_devices) aren't tied to one device.
+        label = device_id or "_fleet"
+
         if device_id and not rate_limiter_allow(device_id):
+            metrics.inc("device_calls_blocked_total", {"device": label, "reason": "rate_limited"})
+            log.warning("device call rate limited", extra={"device_id": device_id, "path": path})
             raise RateLimitedError(device_id)
 
         # If this call is tied to a specific device, check the circuit
         # breaker before even attempting anything.
         if device_id and not circuit_breaker.allow_request(device_id):
+            metrics.inc("device_calls_blocked_total", {"device": label, "reason": "circuit_open"})
+            log.warning("device call refused: circuit open", extra={"device_id": device_id, "path": path})
             raise CircuitOpenError(device_id)
 
         url = f"{self.base_url}{path}"
         last_error = None
 
         for attempt in range(max_retries + 1):
-            try:
-                resp = requests.request(method, url, timeout=self.timeout, **kwargs)
-            except requests.exceptions.ConnectionError as e:
-                last_error = DeviceClientError(f"could not reach device simulator at {url}: {e}")
-            except requests.exceptions.Timeout:
-                last_error = DeviceClientError(f"device simulator timed out: {url}")
-            else:
+            resp = None
+            with metrics.timer() as t:
+                try:
+                    resp = requests.request(method, url, timeout=self.timeout, **kwargs)
+                except requests.exceptions.ConnectionError as e:
+                    last_error = DeviceClientError(f"could not reach device simulator at {url}: {e}")
+                except requests.exceptions.Timeout:
+                    last_error = DeviceClientError(f"device simulator timed out: {url}")
+
+            # A 404 means there's no such device; don't create a metric
+            # series for every mistyped id.
+            series = "_unknown" if resp is not None and resp.status_code == 404 else label
+            metrics.observe("device_request_duration_seconds", t.seconds, {"device": series})
+
+            if resp is not None:
                 if resp.status_code >= 500:
                     # The device is struggling: worth retrying, and it
                     # counts against the device's health.
@@ -123,20 +142,34 @@ class SimulatorDeviceClient(DeviceClient):
                     # breaker, or a few bad requests would mark a healthy
                     # device as down. It does prove the device is
                     # reachable, so it counts as a success.
+                    metrics.inc("device_requests_total", {"device": series, "outcome": "rejected"})
                     if device_id:
                         circuit_breaker.record_success(device_id)
                     raise DeviceClientError(_error_detail(resp), status_code=resp.status_code)
                 else:
+                    metrics.inc("device_requests_total", {"device": series, "outcome": "ok"})
                     if device_id:
                         circuit_breaker.record_success(device_id)
                     return resp.json()
 
+            metrics.inc("device_requests_total", {"device": series, "outcome": "error"})
             if attempt < max_retries:
                 wait_time = 0.5 * (2 ** attempt)
+                metrics.inc("device_retries_total", {"device": label})
+                log.warning(
+                    "device call failed; retrying",
+                    extra={"device_id": device_id, "path": path, "attempt": attempt + 1,
+                           "retry_in_s": wait_time, "error": str(last_error)},
+                )
                 time.sleep(wait_time)
 
-        if device_id:
-            circuit_breaker.record_failure(device_id)
+        log.error(
+            "device call failed after retries",
+            extra={"device_id": device_id, "path": path, "attempts": max_retries + 1, "error": str(last_error)},
+        )
+        if device_id and circuit_breaker.record_failure(device_id):
+            metrics.inc("circuit_opened_total", {"device": label})
+            log.error("circuit opened: pausing calls to device", extra={"device_id": device_id})
         raise last_error
 
     def list_devices(self) -> list:
@@ -148,6 +181,7 @@ class SimulatorDeviceClient(DeviceClient):
         deciding whether an upgrade has finished."""
         if use_cache:
             cached = get_cached_status(device_id)
+            metrics.inc("status_cache_requests_total", {"result": "hit" if cached is not None else "miss"})
             if cached is not None:
                 return cached
 
@@ -155,18 +189,22 @@ class SimulatorDeviceClient(DeviceClient):
         set_cached_status(device_id, result)
         return result
 
+    def _action(self, device_id, path, **kwargs):
+        """A state-changing call. The cached status is now out of date
+        (e.g. still says power "on"), so drop it - even if the call
+        failed, since we can't be sure the device didn't act on it."""
+        try:
+            return self._request("POST", path, device_id=device_id, **kwargs)
+        finally:
+            invalidate_status(device_id)
+
     def set_power(self, device_id: str, power: str) -> dict:
-        return self._request(
-            "POST", f"/devices/{device_id}/power", device_id=device_id, json={"power": power}
-        )
+        return self._action(device_id, f"/devices/{device_id}/power", json={"power": power})
 
     def reset(self, device_id: str) -> dict:
-        return self._request("POST", f"/devices/{device_id}/reset", device_id=device_id)
+        return self._action(device_id, f"/devices/{device_id}/reset")
 
     def upgrade_firmware(self, device_id: str, target_version: str) -> dict:
-        return self._request(
-            "POST",
-            f"/devices/{device_id}/firmware",
-            device_id=device_id,
-            json={"target_version": target_version},
+        return self._action(
+            device_id, f"/devices/{device_id}/firmware", json={"target_version": target_version}
         )

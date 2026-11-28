@@ -75,12 +75,14 @@ local failures = redis.call('HINCRBY', KEYS[1], 'failure_count', 1)
 -- Only a transition INTO open starts the cooldown clock. A slow request
 -- that began before the circuit opened and fails afterwards must not
 -- keep pushing the cooldown back.
+local opened = 0
 if state == 'half_open' or (state == 'closed' and failures >= tonumber(ARGV[1])) then
     redis.call('HSET', KEYS[1], 'state', 'open', 'opened_at', tostring(now))
     redis.call('DEL', KEYS[2])
+    opened = 1
 end
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
-return failures
+return opened
 """
 
 
@@ -115,11 +117,12 @@ class CircuitBreaker:
     def record_failure(self, device_id):
         """The device was unreachable, timed out, or returned a server
         error. Opens the circuit after enough consecutive failures, or
-        immediately if this was the half-open probe."""
-        self._record_failure(
+        immediately if this was the half-open probe. Returns True if this
+        failure is what opened the circuit."""
+        return bool(self._record_failure(
             keys=self._keys(device_id),
             args=[self.failure_threshold, STATE_TTL_SECONDS],
-        )
+        ))
 
     def get_status(self, device_id):
         raw = self.redis.hgetall(self._keys(device_id)[0])
@@ -129,6 +132,29 @@ class CircuitBreaker:
             "failure_count": int(raw.get(b"failure_count", 0)),
             "opened_at": float(opened_at) if opened_at else None,
         }
+
+
+    def get_states(self, device_ids):
+        """{device_id: state} for many devices in one Redis round trip."""
+        pipe = self.redis.pipeline(transaction=False)
+        for device_id in device_ids:
+            pipe.hget(self._keys(device_id)[0], "state")
+        return {
+            device_id: (state.decode() if state else CLOSED)
+            for device_id, state in zip(device_ids, pipe.execute())
+        }
+
+    def all_states(self):
+        """{device_id: state} for every device with breaker state recorded.
+        Devices never seen failing have no record and are closed."""
+        states = {}
+        for key in self.redis.scan_iter(match="circuit:*", count=500):
+            key = key.decode()
+            if key.endswith(":probe"):
+                continue
+            device_id = key[len("circuit:"):]
+            states[device_id] = self.get_status(device_id)["state"]
+        return states
 
 
 # One shared instance, used across the orchestrator. Settings come from

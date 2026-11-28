@@ -37,6 +37,8 @@ locally. Swapping in a real device driver means writing a new
 | Jobs | `orchestrator/jobs.py` | Job records in Postgres (`pending → running → succeeded / failed`). |
 | Auth | `orchestrator/auth.py` | API keys and session tokens, with `viewer` (read-only) and `operator` roles. |
 | Audit log | `orchestrator/audit.py` | Who did what, to which device, with what result. |
+| Metrics & logs | `orchestrator/metrics.py`, `logging_setup.py` | Counters and latency histograms shared by all processes via Redis; JSON logs with request ids. |
+| Database | `orchestrator/db.py` | Per-process Postgres connection pool shared by jobs and the audit log. |
 | Dashboard | `dashboard/` | React + Vite: fleet overview, device detail, audit log, login. |
 | Simulator | `simulator/fake_server.py` | Fake switches and PDUs with realistic upgrade timing and chaos injection. |
 
@@ -92,6 +94,25 @@ locally. Swapping in a real device driver means writing a new
   failure counts, both claim the probe, or overspend tokens. Scripts use
   Redis's clock, so hosts with skewed clocks still agree on timing.
 
+### Observability
+
+- **Metrics shared across processes.** The API and every worker record
+  counters and latency histograms into Redis, so one endpoint shows the
+  whole system. `GET /metrics` serves them in Prometheus format (plus live
+  gauges: queue depth, jobs by status, circuit states). `GET
+  /metrics/summary` gives the same numbers digested for people: latency
+  percentiles, error rates, cache hit rate, job success rate and attempts.
+  Recording a metric never breaks the operation being measured: if Redis
+  is down, it's skipped and logged.
+- **Structured logs.** Every process logs one JSON object per line with
+  fields like `job_id`, `device_id`, `attempt`, `duration_ms`. Each API
+  request gets an id, returned in the `X-Request-ID` header and attached
+  to its log lines; callers can pass their own.
+- **Load tested.** `scripts/load_test.py` found the fleet summary endpoint
+  taking 1.1s under load (an N+1 query plus a new database connection per
+  query). After the fix: 3.8× the throughput, summary p50 down to 207ms.
+  Full results in [`docs/load-test.md`](docs/load-test.md).
+
 ## Running locally
 
 ### Prerequisites
@@ -122,6 +143,10 @@ cd orchestrator && python app.py           # API on :5000
 cd orchestrator && python worker.py        # start a second one to see jobs spread out
 cd dashboard && npm install && npm run dev # dashboard on :5173
 ```
+
+Logs are JSON lines, which suit log tooling but are hard to read in a
+terminal. For local work, set `LOG_FORMAT=text` (PowerShell:
+`$env:LOG_FORMAT="text"`) before starting the API and workers.
 
 On Windows, `start-all.ps1` opens the backend services in separate windows
 (edit `$root` at the top to point at your checkout first).
@@ -171,6 +196,25 @@ an `X-Session-Token` header holding a token from `/login`.
 | POST | `/devices/<id>/firmware` | operator | `{"target_version": ...}`, returns `202` with a job |
 | GET | `/jobs/<job_id>` | viewer | Job status |
 | GET | `/audit-log` | viewer | Audit trail, filter with `?device_id=` |
+| GET | `/metrics` | viewer | Prometheus metrics |
+| GET | `/metrics/summary` | viewer | Key numbers as JSON: latency percentiles, error and cache hit rates, job stats |
+
+To scrape `/metrics` from Prometheus, send the key as a header in the
+scrape config (`http_headers`, Prometheus 2.54+).
+
+## Load testing
+
+With the simulator, API and workers running (a bigger fleet makes it more
+interesting: start the simulator with `SIM_SWITCHES=10 SIM_PDUS=10`):
+
+```bash
+python scripts/load_test.py --duration 60 --readers 20 --operators 4
+```
+
+It reports per-endpoint throughput and p50/p95/p99 latency as callers
+experienced them, waits for queued jobs to finish, then prints the
+server's own numbers. See [`docs/load-test.md`](docs/load-test.md) for
+results.
 
 ## Tests
 
@@ -199,6 +243,10 @@ simulator over HTTP, not mocks.
 | `STALE_PENDING_SECONDS` | `600` | How long a job can wait to reach a worker before it's re-enqueued |
 | `CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive device failures before the circuit opens |
 | `CIRCUIT_COOLDOWN_SECONDS` | `30` | How long an open circuit waits before probing the device |
+| `DB_POOL_SIZE` | `10` | Postgres connections per process |
+| `LOG_FORMAT` | `json` | `json`, or `text` for readable local output |
+| `LOG_LEVEL` | `INFO` | Minimum log level |
+| `SIM_SWITCHES` / `SIM_PDUS` | `1` / `1` | Simulator fleet size |
 
 ## Roadmap
 

@@ -55,6 +55,21 @@ devices = {
     },
 }
 
+# Extra simulated devices for load testing, e.g. SIM_SWITCHES=20 SIM_PDUS=20
+# gives switch-1..switch-20 and pdu-1..pdu-20. Defaults keep the original
+# two-device fleet.
+def _add_simulated_devices(switch_count, pdu_count):
+    for n in range(2, switch_count + 1):
+        devices[f"switch-{n}"] = {**devices["switch-1"], "id": f"switch-{n}", "name": f"aruba-switch-sim-{n}"}
+    for n in range(2, pdu_count + 1):
+        devices[f"pdu-{n}"] = {**devices["pdu-1"], "id": f"pdu-{n}", "name": f"pdu-sim-{n}"}
+
+
+_add_simulated_devices(
+    int(os.environ.get("SIM_SWITCHES", 1)),
+    int(os.environ.get("SIM_PDUS", 1)),
+)
+
 devices_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------

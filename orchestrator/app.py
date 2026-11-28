@@ -26,22 +26,66 @@ CORS is enabled specifically for the dashboard's dev server
 even though they run on different ports.
 """
 
+import logging
 import os
-from flask import Flask, jsonify, request
+import re
+import time
+import uuid
+from flask import Flask, Response, g, jsonify, request
 from flask_cors import CORS
 from device_client import SimulatorDeviceClient, DeviceClientError
 from circuit_breaker import circuit_breaker
 import jobs
 import audit
+import metrics
 import recovery
 from job_queue import redis_conn, task_queue
 from auth import require_role
+from logging_setup import configure_logging
 from tasks import run_firmware_upgrade_job
 
+configure_logging("api")
+log = logging.getLogger("api")
+
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "http://localhost:5173"}})
+CORS(app, resources={r"/*": {"origins": "http://localhost:5173"}}, expose_headers=["X-Request-ID"])
 jobs.init_db()
 audit.init_db()
+
+# A caller-supplied request id is reused (so one id can follow a request
+# across services) only if it looks like an id, not arbitrary text that
+# would end up in our logs.
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+@app.before_request
+def start_request():
+    g.start_time = time.perf_counter()
+    incoming = request.headers.get("X-Request-ID", "")
+    g.request_id = incoming if _REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex
+
+
+@app.after_request
+def finish_request(response):
+    """Time, count, and log every request, and return its id."""
+    duration = time.perf_counter() - g.get("start_time", time.perf_counter())
+    # Label by route template (/devices/<device_id>/status), never the
+    # raw path, so metrics don't get a new series per device id.
+    route = request.url_rule.rule if request.url_rule else "unmatched"
+    metrics.inc("http_requests_total", {"method": request.method, "route": route, "status": response.status_code})
+    metrics.observe("http_request_duration_seconds", duration, {"method": request.method, "route": route})
+
+    response.headers["X-Request-ID"] = g.get("request_id", "")
+    level = logging.ERROR if response.status_code >= 500 else logging.INFO
+    log.log(level, "request", extra={
+        "method": request.method,
+        "path": request.path,
+        "route": route,
+        "status": response.status_code,
+        "duration_ms": round(duration * 1000, 2),
+        "actor": getattr(request, "actor", None),
+    })
+    return response
 
 # In Phase 2 this becomes a proper device registry (Postgres). For now,
 # one client pointed at the simulator is enough to prove the pattern.
@@ -239,18 +283,131 @@ def devices_summary():
     except DeviceClientError as e:
         return jsonify({"error": str(e)}), 502
 
-    summary = []
-    for device in devices:
-        device_jobs = jobs.list_jobs(device_id=device["id"])
-        latest_job = device_jobs[0] if device_jobs else None
-        summary.append({
+    # One query and one Redis round trip for the whole fleet, not one of
+    # each per device (this endpoint was the slowest under load).
+    device_ids = [d["id"] for d in devices]
+    latest = jobs.latest_jobs(device_ids)
+    circuits = circuit_breaker.get_states(device_ids)
+
+    summary = [
+        {
             "device": device,
-            "latest_job": latest_job,
+            "latest_job": latest.get(device["id"]),
             # closed / open / half_open, shared by the API and all workers
-            "circuit": circuit_breaker.get_status(device["id"])["state"],
-        })
+            "circuit": circuits[device["id"]],
+        }
+        for device in devices
+    ]
 
     return jsonify(summary)
+
+
+# --- Metrics ---------------------------------------------------------------------
+
+_CIRCUIT_VALUES = {"closed": 0, "half_open": 1, "open": 2}
+
+
+@app.route("/metrics", methods=["GET"])
+@require_role("viewer")
+def prometheus_metrics():
+    """Prometheus text format. Counters and histograms come from Redis
+    (written by the API and every worker); gauges are read live."""
+    job_stats = jobs.stats()
+    live = [
+        ("job_queue_depth", "Jobs waiting in the Redis queue for a worker.",
+         [({}, len(task_queue))]),
+        ("jobs", "Jobs in Postgres by status.",
+         [({"status": s}, n) for s, n in sorted(job_stats["by_status"].items())]),
+        ("jobs_waiting_retry", "Jobs waiting out a retry backoff delay.",
+         [({}, job_stats["waiting_retry"])]),
+        ("device_circuit_state", "Circuit breaker state: 0 closed, 1 half-open, 2 open.",
+         [({"device": d}, _CIRCUIT_VALUES[st]) for d, st in sorted(circuit_breaker.all_states().items())]),
+    ]
+    return Response(metrics.render_prometheus(live), mimetype="text/plain; version=0.0.4")
+
+
+def _ms(seconds):
+    return round(seconds * 1000, 1) if seconds is not None else None
+
+
+def _latency(hist):
+    return {f"p{int(q * 100)}": _ms(metrics.quantile(q, hist)) for q in (0.5, 0.95, 0.99)}
+
+
+def _ratio(part, whole):
+    return round(part / whole, 4) if whole else None
+
+
+@app.route("/metrics/summary", methods=["GET"])
+@require_role("viewer")
+def metrics_summary():
+    """The same numbers, digested for people: rates and percentiles."""
+    labels = metrics.labels_of
+
+    http_counts = metrics.read_counter("http_requests_total")
+    http_total = sum(http_counts.values())
+    http_5xx = sum(v for k, v in http_counts.items() if labels(k)["status"].startswith("5"))
+    http_hists = metrics.read_histogram("http_request_duration_seconds")
+    by_route = {}
+    for k, hist in http_hists.items():
+        lb = labels(k)
+        by_route[f"{lb['method']} {lb['route']}"] = {"requests": int(hist["count"]), **_latency(hist)}
+
+    device_counts = metrics.read_counter("device_requests_total")
+    outcomes = {"ok": 0, "rejected": 0, "error": 0}
+    for k, v in device_counts.items():
+        outcomes[labels(k)["outcome"]] += v
+    device_calls = sum(outcomes.values())
+    blocked = {"rate_limited": 0, "circuit_open": 0}
+    for k, v in metrics.read_counter("device_calls_blocked_total").items():
+        blocked[labels(k)["reason"]] += v
+
+    cache = {"hit": 0, "miss": 0}
+    for k, v in metrics.read_counter("status_cache_requests_total").items():
+        cache[labels(k)["result"]] += v
+
+    attempts = {labels(k)["outcome"]: int(v) for k, v in metrics.read_counter("job_attempts_total").items()}
+    job_stats = jobs.stats()
+    finished = job_stats["by_status"].get("succeeded", 0) + job_stats["by_status"].get("failed", 0)
+
+    return jsonify({
+        "api": {
+            "requests": int(http_total),
+            "server_errors": int(http_5xx),
+            "error_rate": _ratio(http_5xx, http_total),
+            "latency_ms": _latency(metrics.merge_histograms(http_hists.values())),
+            "by_route": by_route,
+        },
+        "devices": {
+            "calls": int(device_calls),
+            "ok": int(outcomes["ok"]),
+            "rejected": int(outcomes["rejected"]),
+            "errors": int(outcomes["error"]),
+            "error_rate": _ratio(outcomes["error"], device_calls),
+            "retries": int(sum(metrics.read_counter("device_retries_total").values())),
+            "blocked": {k: int(v) for k, v in blocked.items()},
+            "latency_ms": _latency(
+                metrics.merge_histograms(metrics.read_histogram("device_request_duration_seconds").values())
+            ),
+            "circuits": circuit_breaker.all_states(),
+        },
+        "status_cache": {
+            "hits": int(cache["hit"]),
+            "misses": int(cache["miss"]),
+            "hit_rate": _ratio(cache["hit"], cache["hit"] + cache["miss"]),
+        },
+        "jobs": {
+            "by_status": job_stats["by_status"],
+            "queue_depth": len(task_queue),
+            "waiting_retry": job_stats["waiting_retry"],
+            "success_rate": _ratio(job_stats["by_status"].get("succeeded", 0), finished),
+            "avg_attempts": round(job_stats["avg_attempts"], 2) if job_stats["avg_attempts"] else None,
+            "duration_s": {k: round(v, 2) if v is not None else None
+                           for k, v in job_stats["duration_seconds"].items()},
+            "attempt_outcomes": attempts,
+            "recovered": int(sum(metrics.read_counter("job_recoveries_total").values())),
+        },
+    })
 
 
 @app.route("/audit-log", methods=["GET"])
@@ -261,6 +418,5 @@ def get_audit_log():
 
 
 if __name__ == "__main__":
-    print("Orchestrator API running on http://localhost:5000")
-    print(f"Talking to simulator at: {device_client.base_url}")
+    log.info("orchestrator API starting", extra={"port": 5000, "simulator_url": device_client.base_url})
     app.run(host="0.0.0.0", port=5000, debug=False)

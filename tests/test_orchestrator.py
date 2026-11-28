@@ -440,3 +440,81 @@ def test_devices_summary_reports_circuit_state(orchestrator_client):
     circuits = {e["device"]["id"]: e["circuit"] for e in data}
     assert circuits["pdu-1"] == "open"
     assert circuits["switch-1"] == "closed"
+
+
+# --- Observability: request ids, request metrics, /metrics ----------------------
+
+
+def test_every_response_has_a_request_id(orchestrator_client):
+    resp = orchestrator_client.get("/health")
+    assert len(resp.headers["X-Request-ID"]) == 32
+
+
+def test_valid_incoming_request_id_is_reused(orchestrator_client):
+    resp = orchestrator_client.get("/health", headers={"X-Request-ID": "trace-42.a_b"})
+    assert resp.headers["X-Request-ID"] == "trace-42.a_b"
+
+
+def test_junk_request_id_is_replaced(orchestrator_client):
+    """Arbitrary text in the header must not flow into logs."""
+    resp = orchestrator_client.get("/health", headers={"X-Request-ID": 'x" injected=1 {}'})
+    assert resp.headers["X-Request-ID"] != 'x" injected=1 {}'
+    assert len(resp.headers["X-Request-ID"]) == 32
+
+
+def test_requests_are_counted_by_route_template(orchestrator_client):
+    """Labeling by raw path would create a series per device id."""
+    import metrics
+    orchestrator_client.get("/devices/switch-1/status")
+    orchestrator_client.get("/devices/pdu-1/status")
+    orchestrator_client.get("/no-such-page")
+
+    counts = {
+        (lb["route"], lb["status"]): v
+        for lb, v in ((metrics.labels_of(k), v) for k, v in metrics.read_counter("http_requests_total").items())
+    }
+    assert counts[("/devices/<device_id>/status", "200")] == 2
+    assert counts[("unmatched", "404")] == 1
+
+
+def test_metrics_endpoints_require_auth(orchestrator_client):
+    assert orchestrator_client._client.get("/metrics").status_code == 401
+    assert orchestrator_client._client.get("/metrics/summary").status_code == 401
+
+
+def test_prometheus_endpoint_includes_live_gauges(orchestrator_client):
+    from circuit_breaker import circuit_breaker
+    for _ in range(circuit_breaker.failure_threshold):
+        circuit_breaker.record_failure("pdu-1")
+    _insert_job("switch-1", "pending", age_seconds=0)
+
+    resp = orchestrator_client.get("/metrics")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/plain"
+    lines = resp.get_data(as_text=True).splitlines()
+    assert 'jobs{status="pending"} 1' in lines
+    assert 'device_circuit_state{device="pdu-1"} 2' in lines
+    assert "job_queue_depth 0" in lines
+
+
+def test_metrics_summary_reports_cache_hit_rate_and_latency(orchestrator_client):
+    orchestrator_client.get("/devices/switch-1/status")   # miss
+    orchestrator_client.get("/devices/switch-1/status")   # hit
+    summary = orchestrator_client.get("/metrics/summary").get_json()
+
+    assert summary["status_cache"] == {"hits": 1, "misses": 1, "hit_rate": 0.5}
+    assert summary["devices"]["ok"] >= 1
+    assert summary["api"]["latency_ms"]["p50"] is not None
+    assert "GET /devices/<device_id>/status" in summary["api"]["by_route"]
+    assert set(summary["jobs"]) >= {"by_status", "queue_depth", "success_rate", "duration_s"}
+
+
+def test_power_change_is_visible_immediately(orchestrator_client):
+    """Status reads are cached for 5s; an action must drop the cached copy
+    or the next read reports the old state."""
+    assert orchestrator_client.get("/devices/pdu-1/status").get_json()["power"] == "on"   # now cached
+    orchestrator_client.post("/devices/pdu-1/power", json={"power": "off"})
+    try:
+        assert orchestrator_client.get("/devices/pdu-1/status").get_json()["power"] == "off"
+    finally:
+        orchestrator_client.post("/devices/pdu-1/power", json={"power": "on"})
