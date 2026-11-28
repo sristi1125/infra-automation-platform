@@ -293,3 +293,29 @@ def test_retry_recovers_from_transient_failure(client, monkeypatch):
     assert client.reset(DEVICE)["id"] == DEVICE
     assert len(calls) == 2
     assert cb_module.circuit_breaker.get_status(DEVICE)["failure_count"] == 0
+
+
+def test_circuit_opening_and_blocked_calls_are_counted(client, monkeypatch):
+    import metrics
+    respond_with(monkeypatch, requests.exceptions.ConnectionError("refused"))
+    threshold = cb_module.circuit_breaker.failure_threshold
+    for _ in range(threshold):
+        with pytest.raises(dc_module.DeviceClientError):
+            client.reset(DEVICE)
+    with pytest.raises(dc_module.CircuitOpenError):
+        client.reset(DEVICE)
+
+    assert metrics.read_counter("circuit_opened_total") == {f'device="{DEVICE}"': 1.0}
+    assert metrics.read_counter("device_calls_blocked_total") == {
+        f'device="{DEVICE}",reason="circuit_open"': 1.0
+    }
+    assert metrics.read_counter("device_retries_total") == {f'device="{DEVICE}"': threshold * 3.0}
+    errors = metrics.read_counter("device_requests_total")
+    assert errors == {f'device="{DEVICE}",outcome="error"': threshold * 4.0}
+
+
+def test_get_states_reads_many_devices_at_once():
+    breaker = make_breaker()
+    for _ in range(3):
+        breaker.record_failure("pdu-1")
+    assert breaker.get_states(["pdu-1", DEVICE]) == {"pdu-1": OPEN, DEVICE: CLOSED}

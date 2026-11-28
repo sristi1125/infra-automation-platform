@@ -18,15 +18,8 @@ import psycopg2
 import psycopg2.errors
 import psycopg2.extras
 from datetime import datetime, timedelta, timezone
-from contextlib import contextmanager
+from db import get_conn
 
-DB_CONFIG = {
-    "host": os.environ.get("POSTGRES_HOST", "localhost"),
-    "port": os.environ.get("POSTGRES_PORT", "5432"),
-    "dbname": os.environ.get("POSTGRES_DB", "infra_automation"),
-    "user": os.environ.get("POSTGRES_USER", "infra"),
-    "password": os.environ.get("POSTGRES_PASSWORD", "infra_dev_password"),
-}
 
 # --- Retry and recovery settings -------------------------------------------
 #
@@ -95,6 +88,12 @@ def init_db():
             # pending/running job for the same device, so two simultaneous
             # requests can't both get through the "already in progress"
             # check, even across multiple API instances.
+            # Serves "latest job per device" (fleet summary) and per-device
+            # history without scanning the whole table.
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS jobs_device_created
+                ON jobs (device_id, created_at DESC)
+            """)
             cur.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_active_per_device
                 ON jobs (device_id) WHERE status IN ('pending', 'running')
@@ -104,15 +103,6 @@ def init_db():
 
 class ActiveJobExists(Exception):
     """Raised by create_job when the device already has an active job."""
-
-
-@contextmanager
-def get_conn():
-    conn = psycopg2.connect(**DB_CONFIG)
-    try:
-        yield conn
-    finally:
-        conn.close()
 
 
 def _now():
@@ -180,6 +170,22 @@ def list_jobs(device_id=None):
                 cur.execute("SELECT * FROM jobs ORDER BY created_at DESC")
             rows = cur.fetchall()
             return [_row_to_dict(r) for r in rows]
+
+
+def latest_jobs(device_ids):
+    """{device_id: most recent job} for many devices in one query, rather
+    than one query (and full job history) per device."""
+    if not device_ids:
+        return {}
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """SELECT DISTINCT ON (device_id) * FROM jobs
+                   WHERE device_id = ANY(%s)
+                   ORDER BY device_id, created_at DESC""",
+                (list(device_ids),),
+            )
+            return {row["device_id"]: _row_to_dict(row) for row in cur.fetchall()}
 
 
 def has_active_job_for_device(device_id):
@@ -328,3 +334,31 @@ def _row_to_dict(row):
     if d.get("run_after"):
         d["run_after"] = d["run_after"].isoformat()
     return d
+
+# --- Stats for /metrics ---------------------------------------------------------
+
+
+def stats():
+    """Current job numbers, straight from the source of truth."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status, count(*) FROM jobs GROUP BY status")
+            by_status = {status: count for status, count in cur.fetchall()}
+            cur.execute("SELECT count(*) FROM jobs WHERE status = 'pending' AND run_after IS NOT NULL")
+            waiting_retry = cur.fetchone()[0]
+            cur.execute("""
+                SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM updated_at - created_at)),
+                       percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM updated_at - created_at)),
+                       avg(attempts)
+                FROM jobs WHERE status IN ('succeeded', 'failed')
+            """)
+            p50, p95, avg_attempts = cur.fetchone()
+    return {
+        "by_status": by_status,
+        "waiting_retry": waiting_retry,
+        "duration_seconds": {
+            "p50": float(p50) if p50 is not None else None,
+            "p95": float(p95) if p95 is not None else None,
+        },
+        "avg_attempts": float(avg_attempts) if avg_attempts is not None else None,
+    }

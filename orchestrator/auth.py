@@ -80,7 +80,7 @@ def require_role(minimum_role):
     def decorator(f):
         @wraps(f)
         def wrapped(*args, **kwargs):
-            from app import redis_conn
+            from job_queue import redis_conn
             actor, role = get_actor_and_role(redis_conn)
             if role is None:
                 return jsonify({"error": "missing or invalid credentials"}), 401

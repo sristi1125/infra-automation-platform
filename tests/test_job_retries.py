@@ -457,3 +457,71 @@ def test_killed_worker_job_is_finished_by_another_worker(simulator):
     assert job["attempts"] == 2
     device = requests.get(f"{SIM_URL}/devices/{device_id}/status").json()
     assert device["firmware_version"] == target
+
+
+def test_attempt_outcomes_are_counted(device):
+    import metrics
+    device(["updating", ("done", "2.0.0")])
+    run_task(new_job("switch-1"))
+    device(["updating", "failed"])
+    run_task(new_job("pdu-1"))
+    assert metrics.read_counter("job_attempts_total") == {
+        'outcome="succeeded"': 1.0,
+        'outcome="retrying"': 1.0,
+    }
+
+
+# --- Fleet-wide queries and the connection pool ----------------------------------
+
+
+def test_latest_jobs_returns_newest_per_device_in_one_query():
+    older = new_job("switch-1")
+    jobs.update_job(older, "succeeded")
+    newer = new_job("switch-1")
+    pdu_job = new_job("pdu-1")
+
+    latest = jobs.latest_jobs(["switch-1", "pdu-1", "switch-9"])
+
+    assert latest["switch-1"]["id"] == newer
+    assert latest["pdu-1"]["id"] == pdu_job
+    assert "switch-9" not in latest            # no jobs yet
+    assert jobs.latest_jobs([]) == {}
+
+
+def test_pool_hands_back_clean_connections():
+    """An uncommitted change must not leak to the next borrower."""
+    job_id = new_job()
+    with jobs.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE jobs SET status = 'failed' WHERE id = %s", (job_id,))
+        # no commit
+    assert jobs.get_job(job_id)["status"] == "pending"
+
+
+def test_pool_blocks_instead_of_failing_when_exhausted(monkeypatch):
+    """psycopg2's pool raises when empty; ours makes callers wait."""
+    import db
+    monkeypatch.setattr(db, "_slots", threading.BoundedSemaphore(2))
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with db.get_conn():
+            held.set()
+            release.wait(5)
+
+    holders = [threading.Thread(target=hold) for _ in range(2)]
+    for t in holders:
+        t.start()
+    held.wait(5)
+
+    finished = []
+    waiter = threading.Thread(target=lambda: finished.append(jobs.get_job("nope")))
+    waiter.start()
+    time.sleep(0.3)
+    assert not finished                        # waiting, not erroring
+    release.set()
+    waiter.join(5)
+    assert finished == [None]
+    for t in holders:
+        t.join(5)

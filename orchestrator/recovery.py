@@ -14,8 +14,13 @@ If enqueueing fails here, the job stays 'pending' and is picked up by a
 later sweep once it's been waiting STALE_PENDING_SECONDS.
 """
 
+import logging
+
 import jobs
+import metrics
 from tasks import run_firmware_upgrade_job
+
+log = logging.getLogger(__name__)
 
 TASKS = {
     "firmware_upgrade": lambda job: (
@@ -35,4 +40,9 @@ def run_sweep(queue, device_id=None):
         func, args = build(job)
         queue.enqueue(func, *args)
         enqueued.append(job["id"])
+        metrics.inc("job_recoveries_total")
+        log.info(
+            "job enqueued for another attempt",
+            extra={"job_id": job["id"], "device_id": job["device_id"], "attempt": job["attempts"]},
+        )
     return enqueued
