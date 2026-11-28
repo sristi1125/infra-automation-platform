@@ -359,9 +359,10 @@ def metrics_summary():
         by_route[f"{lb['method']} {lb['route']}"] = {"requests": int(hist["count"]), **_latency(hist)}
 
     device_counts = metrics.read_counter("device_requests_total")
-    outcomes = {"ok": 0, "rejected": 0, "error": 0}
+    outcomes = {"ok": 0, "rejected": 0, "throttled": 0, "error": 0}
     for k, v in device_counts.items():
-        outcomes[labels(k)["outcome"]] += v
+        outcome = labels(k)["outcome"]
+        outcomes[outcome] = outcomes.get(outcome, 0) + v
     device_calls = sum(outcomes.values())
     blocked = {"rate_limited": 0, "circuit_open": 0}
     for k, v in metrics.read_counter("device_calls_blocked_total").items():
@@ -387,6 +388,7 @@ def metrics_summary():
             "calls": int(device_calls),
             "ok": int(outcomes["ok"]),
             "rejected": int(outcomes["rejected"]),
+            "throttled": int(outcomes["throttled"]),
             "errors": int(outcomes["error"]),
             "error_rate": _ratio(outcomes["error"], device_calls),
             "retries": int(sum(metrics.read_counter("device_retries_total").values())),
@@ -395,6 +397,7 @@ def metrics_summary():
                 metrics.merge_histograms(metrics.read_histogram("device_request_duration_seconds").values())
             ),
             "circuits": circuit_breaker.all_states(),
+            "circuits_opened": int(sum(metrics.read_counter("circuit_opened_total").values())),
         },
         "status_cache": {
             "hits": int(cache["hit"]),

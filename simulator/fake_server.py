@@ -16,6 +16,7 @@ Key upgrades from v1:
 
 import os
 import random
+import socket
 import threading
 import time
 import uuid
@@ -75,28 +76,90 @@ devices_lock = threading.Lock()
 # ---------------------------------------------------------------------------
 # Chaos / failure injection
 # ---------------------------------------------------------------------------
-# Global fail rate can be set via env var or the /chaos endpoint. Any
-# mutating request has this chance of returning a simulated failure
-# (500) or, separately, hanging briefly to simulate a slow device.
+# Faults can be set via env vars or the /chaos endpoint. On each device
+# request (status, power, reset, firmware), at most one fault is picked:
+#
+#   fail_rate        503 "device unreachable"            (CHAOS_FAIL_RATE)
+#   timeout_rate     hang past the client's timeout       (CHAOS_TIMEOUT_RATE)
+#   disconnect_rate  drop the connection, no response     (CHAOS_DISCONNECT_RATE)
+#   rate_limit_rate  429 with a Retry-After header        (CHAOS_RATE_LIMIT_RATE)
+#
+# fail_rate is also the chance a firmware upgrade fails during
+# verification. Latency (min/max_latency_ms) is added to every request.
+# Devices listed in down_devices fail every request: a full outage, the
+# case the circuit breaker exists for.
+
+FAULTS = ("fail_rate", "timeout_rate", "disconnect_rate", "rate_limit_rate")
 
 chaos_state = {
-    "fail_rate": float(os.environ.get("CHAOS_FAIL_RATE", 0.0)),  # 0.0 - 1.0
+    "fail_rate": float(os.environ.get("CHAOS_FAIL_RATE", 0.0)),
+    "timeout_rate": float(os.environ.get("CHAOS_TIMEOUT_RATE", 0.0)),
+    "disconnect_rate": float(os.environ.get("CHAOS_DISCONNECT_RATE", 0.0)),
+    "rate_limit_rate": float(os.environ.get("CHAOS_RATE_LIMIT_RATE", 0.0)),
+    "timeout_hang_ms": int(os.environ.get("CHAOS_TIMEOUT_HANG_MS", 8000)),
     "min_latency_ms": 0,
     "max_latency_ms": 0,
+    "down_devices": [],   # these devices fail every request (an outage)
 }
 
+# How often each fault actually fired, so a test run can report it.
+chaos_counts = {fault: 0 for fault in FAULTS + ("down_device",)}
+chaos_counts_lock = threading.Lock()
 
-def maybe_inject_chaos():
-    """Call at the top of mutating endpoints. May sleep (simulated latency)
-    and/or raise to simulate a device failure."""
+
+def _pick_fault():
+    roll = random.random()
+    threshold = 0.0
+    for fault in FAULTS:
+        threshold += chaos_state[fault]
+        if roll < threshold:
+            with chaos_counts_lock:
+                chaos_counts[fault] += 1
+            return fault
+    return None
+
+
+def _drop_connection():
+    """Close the client's socket without sending a response, like a device
+    that crashed or a network path that died mid-request."""
+    sock = request.environ.get("werkzeug.socket")
+    if sock is None:
+        return False  # not running under a real server (e.g. test client)
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+    return True
+
+
+def maybe_inject_chaos(device_id):
+    """Call at the top of device endpoints. Adds latency, then may inject
+    a fault. Returns a response to send instead of the real one, or None.
+    A device in down_devices fails every request, like a dead device."""
+    if device_id in chaos_state["down_devices"]:
+        with chaos_counts_lock:
+            chaos_counts["down_device"] += 1
+        return jsonify({"error": "device unreachable (simulated outage)"}), 503
+
     lo = chaos_state["min_latency_ms"]
     hi = chaos_state["max_latency_ms"]
     if hi > 0:
         time.sleep(random.uniform(lo, hi) / 1000.0)
 
-    if random.random() < chaos_state["fail_rate"]:
-        return True  # caller should return a failure response
-    return False
+    fault = _pick_fault()
+    if fault == "timeout_rate":
+        time.sleep(chaos_state["timeout_hang_ms"] / 1000.0)
+        return jsonify({"error": "device timed out (simulated)"}), 504
+    if fault == "disconnect_rate" and _drop_connection():
+        return "", 500  # never reaches the client: the socket is closed
+    if fault == "rate_limit_rate":
+        resp = jsonify({"error": "device busy, retry later (simulated rate limit)"})
+        resp.headers["Retry-After"] = "1"
+        return resp, 429
+    if fault in ("fail_rate", "disconnect_rate"):
+        return jsonify({"error": "device unreachable (simulated failure)"}), 503
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -152,8 +215,9 @@ def get_status(device_id):
     if device is None:
         return jsonify({"error": f"unknown device '{device_id}'"}), 404
 
-    if maybe_inject_chaos():
-        return jsonify({"error": "device unreachable (simulated failure)"}), 503
+    fault = maybe_inject_chaos(device_id)
+    if fault:
+        return fault
 
     return jsonify(device)
 
@@ -171,8 +235,9 @@ def set_power(device_id):
     if new_power not in ("on", "off"):
         return jsonify({"error": "power must be 'on' or 'off'"}), 400
 
-    if maybe_inject_chaos():
-        return jsonify({"error": "device unreachable (simulated failure)"}), 503
+    fault = maybe_inject_chaos(device_id)
+    if fault:
+        return fault
 
     with devices_lock:
         devices[device_id]["power"] = new_power
@@ -184,8 +249,9 @@ def reset_device(device_id):
     if get_device_or_404(device_id) is None:
         return jsonify({"error": f"unknown device '{device_id}'"}), 404
 
-    if maybe_inject_chaos():
-        return jsonify({"error": "device unreachable (simulated failure)"}), 503
+    fault = maybe_inject_chaos(device_id)
+    if fault:
+        return fault
 
     with devices_lock:
         devices[device_id]["power"] = "off"
@@ -211,6 +277,10 @@ def upgrade_firmware(device_id):
     if not isinstance(target_version, str) or not target_version.strip():
         return jsonify({"error": "target_version must be a non-empty string"}), 400
 
+    fault = maybe_inject_chaos(device_id)
+    if fault:
+        return fault
+
     with devices_lock:
         if devices[device_id]["firmware_status"] in ("updating", "verifying"):
             return jsonify({"error": "an upgrade is already in progress"}), 409
@@ -228,24 +298,43 @@ def upgrade_firmware(device_id):
     }), 202
 
 
-@app.route("/chaos", methods=["POST"])
+@app.route("/chaos", methods=["GET", "POST"])
 def configure_chaos():
-    """Dev/test-only endpoint to tune failure injection at runtime.
-    e.g. {"fail_rate": 0.3, "min_latency_ms": 100, "max_latency_ms": 500}
-    """
+    """Dev/test-only endpoint to tune failure injection at runtime, e.g.
+    {"fail_rate": 0.05, "timeout_rate": 0.02, "disconnect_rate": 0.02,
+     "rate_limit_rate": 0.05, "timeout_hang_ms": 8000,
+     "min_latency_ms": 10, "max_latency_ms": 50, "down_devices": ["pdu-3"]}
+    GET returns the settings plus how often each fault has fired;
+    {"reset_counts": true} zeroes those counts."""
+    if request.method == "GET":
+        with chaos_counts_lock:
+            return jsonify({**chaos_state, "fired": dict(chaos_counts)})
+
     payload = request.get_json(silent=True) or {}
 
-    if "fail_rate" in payload:
-        rate = payload["fail_rate"]
-        if not isinstance(rate, (int, float)) or not (0 <= rate <= 1):
-            return jsonify({"error": "fail_rate must be a number between 0 and 1"}), 400
-        chaos_state["fail_rate"] = float(rate)
+    rates = {f: payload.get(f, chaos_state[f]) for f in FAULTS}
+    for fault, rate in rates.items():
+        if not isinstance(rate, (int, float)) or isinstance(rate, bool) or not (0 <= rate <= 1):
+            return jsonify({"error": f"{fault} must be a number between 0 and 1"}), 400
+    if sum(rates.values()) > 1:
+        return jsonify({"error": "fault rates must add up to at most 1"}), 400
+    for fault, rate in rates.items():
+        chaos_state[fault] = float(rate)
 
-    if "min_latency_ms" in payload:
-        chaos_state["min_latency_ms"] = max(0, int(payload["min_latency_ms"]))
+    for key in ("timeout_hang_ms", "min_latency_ms", "max_latency_ms"):
+        if key in payload:
+            chaos_state[key] = max(0, int(payload[key]))
 
-    if "max_latency_ms" in payload:
-        chaos_state["max_latency_ms"] = max(0, int(payload["max_latency_ms"]))
+    if "down_devices" in payload:
+        down = payload["down_devices"]
+        if not isinstance(down, list) or not all(isinstance(d, str) for d in down):
+            return jsonify({"error": "down_devices must be a list of device ids"}), 400
+        chaos_state["down_devices"] = down
+
+    if payload.get("reset_counts"):
+        with chaos_counts_lock:
+            for fault in chaos_counts:
+                chaos_counts[fault] = 0
 
     return jsonify(chaos_state)
 

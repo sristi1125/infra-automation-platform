@@ -18,8 +18,9 @@ too many requests too quickly), a circuit breaker (fails fast if a
 device has been consistently failing), then the actual HTTP call with
 retries. Status reads are also cached briefly in Redis.
 
-Only signs of an unhealthy device - unreachable, timed out, or a 5xx
-response - are retried and count toward opening the circuit. A 4xx
+Only signs of an unhealthy device - unreachable, timed out, a 5xx, or a
+429 asking us to back off (its Retry-After is honored) - are retried and
+count toward opening the circuit. A 4xx
 means the device answered but rejected the request, so it's raised
 immediately and counts as the device being reachable.
 """
@@ -80,6 +81,18 @@ class RateLimitedError(DeviceClientError):
         super().__init__(f"rate limit exceeded for device '{device_id}' - slow down", status_code=429)
 
 
+MAX_RETRY_AFTER_SECONDS = 5.0
+
+
+def _retry_after_seconds(resp):
+    """Seconds from a Retry-After header (numeric form), capped so a
+    misbehaving device can't stall a worker. None if absent or invalid."""
+    try:
+        return min(max(float(resp.headers.get("Retry-After", "")), 0.0), MAX_RETRY_AFTER_SECONDS)
+    except ValueError:
+        return None
+
+
 def _error_detail(resp):
     try:
         return resp.json().get("error", resp.text)
@@ -129,8 +142,17 @@ class SimulatorDeviceClient(DeviceClient):
             series = "_unknown" if resp is not None and resp.status_code == 404 else label
             metrics.observe("device_request_duration_seconds", t.seconds, {"device": series})
 
+            retry_after, throttled = None, False
             if resp is not None:
-                if resp.status_code >= 500:
+                if resp.status_code == 429:
+                    # The device is up but asking us to back off. Retry,
+                    # waiting as long as it asks (within reason). If it
+                    # keeps refusing, that counts against its health like
+                    # any other failure, so the breaker gives it room.
+                    last_error = DeviceClientError(_error_detail(resp), status_code=429)
+                    retry_after, throttled = _retry_after_seconds(resp), True
+                    metrics.inc("device_requests_total", {"device": series, "outcome": "throttled"})
+                elif resp.status_code >= 500:
                     # The device is struggling: worth retrying, and it
                     # counts against the device's health.
                     last_error = DeviceClientError(_error_detail(resp), status_code=resp.status_code)
@@ -152,9 +174,10 @@ class SimulatorDeviceClient(DeviceClient):
                         circuit_breaker.record_success(device_id)
                     return resp.json()
 
-            metrics.inc("device_requests_total", {"device": series, "outcome": "error"})
+            if not throttled:
+                metrics.inc("device_requests_total", {"device": series, "outcome": "error"})
             if attempt < max_retries:
-                wait_time = 0.5 * (2 ** attempt)
+                wait_time = retry_after if retry_after is not None else 0.5 * (2 ** attempt)
                 metrics.inc("device_retries_total", {"device": label})
                 log.warning(
                     "device call failed; retrying",

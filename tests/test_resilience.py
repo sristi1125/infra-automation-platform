@@ -210,10 +210,11 @@ def test_rate_limits_are_per_device(no_refill):
 
 
 class FakeResponse:
-    def __init__(self, status_code, body=None):
+    def __init__(self, status_code, body=None, headers=None):
         self.status_code = status_code
         self._body = body if body is not None else {}
         self.text = str(self._body)
+        self.headers = headers or {}
 
     def json(self):
         return self._body
@@ -319,3 +320,51 @@ def test_get_states_reads_many_devices_at_once():
     for _ in range(3):
         breaker.record_failure("pdu-1")
     assert breaker.get_states(["pdu-1", DEVICE]) == {"pdu-1": OPEN, DEVICE: CLOSED}
+
+
+# --- Device-side rate limiting (429) -------------------------------------------
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Record retry waits instead of sleeping."""
+    waits = []
+    monkeypatch.setattr(dc_module.time, "sleep", waits.append)
+    return waits
+
+
+def test_device_429_is_retried_honoring_retry_after(monkeypatch, sleeps):
+    client = dc_module.SimulatorDeviceClient(base_url="http://device.invalid")
+    respond_with(
+        monkeypatch,
+        FakeResponse(429, {"error": "busy"}, {"Retry-After": "2"}),
+        FakeResponse(200, {"id": DEVICE}),
+    )
+    assert client.reset(DEVICE) == {"id": DEVICE}
+    assert sleeps == [2.0]
+
+
+@pytest.mark.parametrize("header, expected_wait", [
+    ("120", dc_module.MAX_RETRY_AFTER_SECONDS),   # capped: can't stall a worker
+    ("soon", 0.5),                                 # unparseable: normal backoff
+    (None, 0.5),
+])
+def test_retry_after_is_capped_or_falls_back(monkeypatch, sleeps, header, expected_wait):
+    client = dc_module.SimulatorDeviceClient(base_url="http://device.invalid")
+    headers = {"Retry-After": header} if header else {}
+    respond_with(monkeypatch, FakeResponse(429, {"error": "busy"}, headers), FakeResponse(200, {}))
+    client.reset(DEVICE)
+    assert sleeps == [expected_wait]
+
+
+def test_persistent_429_fails_and_counts_against_device(monkeypatch, sleeps):
+    import metrics
+    client = dc_module.SimulatorDeviceClient(base_url="http://device.invalid")
+    calls = respond_with(monkeypatch, FakeResponse(429, {"error": "busy"}, {"Retry-After": "1"}))
+    with pytest.raises(dc_module.DeviceClientError) as exc:
+        client.reset(DEVICE)
+    assert exc.value.status_code == 429
+    assert len(calls) == 4
+    assert cb_module.circuit_breaker.get_status(DEVICE)["failure_count"] == 1
+    # Counted once per call as throttled, never also as an error.
+    assert metrics.read_counter("device_requests_total") == {f'device="{DEVICE}",outcome="throttled"': 4.0}
