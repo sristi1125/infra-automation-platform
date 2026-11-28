@@ -23,7 +23,8 @@ import fake_server  # noqa: E402
 def client():
     fake_server.app.config["TESTING"] = True
     # Reset chaos + device state before every test
-    fake_server.chaos_state["fail_rate"] = 0.0
+    for fault in fake_server.FAULTS:
+        fake_server.chaos_state[fault] = 0.0
     fake_server.chaos_state["min_latency_ms"] = 0
     fake_server.chaos_state["max_latency_ms"] = 0
     with fake_server.devices_lock:

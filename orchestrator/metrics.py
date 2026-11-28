@@ -47,7 +47,7 @@ REGISTRY = {
     "http_request_duration_seconds": (HISTOGRAM, "API request latency.", ("method", "route")),
     "device_requests_total": (
         COUNTER,
-        "HTTP calls to devices. outcome: ok, rejected (4xx), error (5xx, unreachable, timeout).",
+        "HTTP calls to devices. outcome: ok, rejected (4xx), throttled (429), error (5xx, unreachable, timeout).",
         ("device", "outcome"),
     ),
     "device_request_duration_seconds": (HISTOGRAM, "Latency of individual device HTTP calls.", ("device",)),
