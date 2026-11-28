@@ -31,7 +31,8 @@ locally. Swapping in a real device driver means writing a new
 | Component | Path | What it does |
 |---|---|---|
 | Orchestrator API | `orchestrator/app.py` | Validates requests, records jobs and audit entries, enqueues long-running work. Never blocks on a firmware upgrade. |
-| Worker | `orchestrator/worker.py`, `tasks.py` | Pulls jobs off the queue and tracks the upgrade on the device until it finishes. Run as many as you like. |
+| Worker | `orchestrator/worker.py`, `tasks.py` | Pulls jobs off the queue and drives the upgrade on the device until it finishes. Run as many as you like. |
+| Recovery | `orchestrator/recovery.py` | Runs in every worker: re-enqueues due retries and jobs whose worker crashed. |
 | Device client | `orchestrator/device_client.py` | The only code that talks to devices. Handles retries, per-device rate limiting (`rate_limiter.py`), circuit breaking (`circuit_breaker.py`), and 5s status caching (`cache.py`). |
 | Jobs | `orchestrator/jobs.py` | Job records in Postgres (`pending → running → succeeded / failed`). |
 | Auth | `orchestrator/auth.py` | API keys and session tokens, with `viewer` (read-only) and `operator` roles. |
@@ -46,11 +47,27 @@ locally. Swapping in a real device driver means writing a new
   per device. The API claims the device by inserting the job *before*
   touching it, so even simultaneous requests across multiple API instances
   can't both start an upgrade. The loser gets `409`.
-- **Abandoned jobs don't block devices.** If a worker crashes mid-job, or
-  a job never reaches a worker, it's marked `failed` with the reason once
-  it's been `running` longer than `STALE_RUNNING_SECONDS` (default 120) or
-  `pending` longer than `STALE_PENDING_SECONDS` (default 600). This happens
-  before every new-job check and whenever a worker starts.
+- **Jobs retry, and survive worker crashes.** Each job gets up to 3
+  attempts (`JOB_MAX_ATTEMPTS`). A failed attempt (device reported failure,
+  device unreachable, circuit open, timed out) is retried after a backoff
+  of 5s, then 10s. A running attempt sends a heartbeat every few seconds;
+  if a worker dies, its job is handed to a new attempt once the heartbeat
+  is `STALE_RUNNING_SECONDS` (default 30) old. A job that never reached a
+  worker is re-enqueued after `STALE_PENDING_SECONDS` (default 600). Out of
+  attempts, the job is marked `failed` with the reason. Every worker runs
+  this recovery sweep on a timer, so it keeps working as long as one
+  worker is alive.
+- **Retries pick up where things left off.** An attempt never assumes the
+  device's state: if an upgrade is in progress it watches it, if the
+  device is already at the target version it records success, otherwise
+  it (re)starts the upgrade. Jobs read the device directly, not the status
+  cache, so an old "done" can't end a new upgrade early.
+- **A presumed-dead worker can't corrupt a job.** Every write a worker
+  makes is conditioned on its attempt number (a fencing token). If a slow
+  worker is presumed dead and its job moves to attempt 2, anything the
+  old worker writes afterwards is ignored, and its next heartbeat tells
+  it to stop. Concurrent sweeps use `UPDATE ... RETURNING`, so each job is
+  re-enqueued exactly once.
 - **No orphaned jobs.** If the device rejects the command, the claim is
   released. If the queue is unreachable, the job is marked `failed` and
   the API returns `503`.
@@ -128,6 +145,11 @@ Make devices flaky to watch retries and the circuit breaker kick in:
 curl -X POST -H "Content-Type: application/json" -d "{\"fail_rate\": 0.3}" http://localhost:5001/chaos
 ```
 
+To see crash recovery, run two workers, start a firmware upgrade, and
+close the window of the worker that picked it up while the job is
+`running`. Within about 30 seconds the other worker takes the job over
+as attempt 2 and finishes it.
+
 These are development credentials. Override them with `OPERATOR_API_KEY`,
 `VIEWER_API_KEY`, `OPERATOR_PASSWORD`, and `VIEWER_PASSWORD`.
 
@@ -171,8 +193,10 @@ simulator over HTTP, not mocks.
 | `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `infra_automation` / `infra` / `infra_dev_password` | Matches `docker-compose.yml` |
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` | `localhost` / `6379` / `0` | Redis connection |
 | `SIMULATOR_URL` | `http://localhost:5001` | Where the device client sends requests |
-| `STALE_RUNNING_SECONDS` | `120` | When a `running` job counts as abandoned |
-| `STALE_PENDING_SECONDS` | `600` | When a `pending` job counts as abandoned |
+| `JOB_MAX_ATTEMPTS` | `3` | Attempts per job before it's marked failed |
+| `JOB_RETRY_BASE_SECONDS` | `5` | Retry delay, doubling each attempt (5s, 10s, ...) |
+| `STALE_RUNNING_SECONDS` | `30` | How long without a heartbeat before a running job's worker is presumed dead |
+| `STALE_PENDING_SECONDS` | `600` | How long a job can wait to reach a worker before it's re-enqueued |
 | `CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive device failures before the circuit opens |
 | `CIRCUIT_COOLDOWN_SECONDS` | `30` | How long an open circuit waits before probing the device |
 

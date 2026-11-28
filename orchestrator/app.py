@@ -31,10 +31,10 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 from device_client import SimulatorDeviceClient, DeviceClientError
 from circuit_breaker import circuit_breaker
-from redis import Redis
-from rq import Queue
 import jobs
 import audit
+import recovery
+from job_queue import redis_conn, task_queue
 from auth import require_role
 from tasks import run_firmware_upgrade_job
 
@@ -49,12 +49,6 @@ device_client = SimulatorDeviceClient(
     base_url=os.environ.get("SIMULATOR_URL", "http://localhost:5001")
 )
 
-redis_conn = Redis(
-    host=os.environ.get("REDIS_HOST", "localhost"),
-    port=int(os.environ.get("REDIS_PORT", 6379)),
-    db=int(os.environ.get("REDIS_DB", 0)),
-)
-task_queue = Queue("firmware_upgrades", connection=redis_conn)
 
 
 @app.route("/health", methods=["GET"])
@@ -188,7 +182,9 @@ def upgrade_firmware(device_id):
 
     busy = jsonify({"error": "a job is already in progress for this device"}), 409
 
-    # Cheap early exit (also clears out jobs abandoned by dead workers).
+    # Hand any abandoned job for this device to a new attempt (or fail it
+    # if it's out of attempts) before deciding whether the device is busy.
+    recovery.run_sweep(task_queue, device_id)
     if jobs.has_active_job_for_device(device_id):
         return busy
 
@@ -211,7 +207,7 @@ def upgrade_firmware(device_id):
     # Instead of starting our own thread, hand this off to the Redis
     # queue - a separate worker process will pick it up and run it.
     try:
-        task_queue.enqueue(run_firmware_upgrade_job, job["id"], device_id, target_version)
+        task_queue.enqueue(run_firmware_upgrade_job, job["id"], device_id, target_version, 1)
     except Exception as e:
         # The device is upgrading but nothing will track it; record that
         # rather than leaving a 'pending' job no worker will ever see.
