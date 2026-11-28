@@ -518,3 +518,15 @@ def test_power_change_is_visible_immediately(orchestrator_client):
         assert orchestrator_client.get("/devices/pdu-1/status").get_json()["power"] == "off"
     finally:
         orchestrator_client.post("/devices/pdu-1/power", json={"power": "on"})
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:5173", "app://dashboard"])
+def test_cors_allows_dashboard_origins(orchestrator_client, origin):
+    """The browser dev server and the Electron app may both call the API."""
+    resp = orchestrator_client.get("/health", headers={"Origin": origin})
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+
+
+def test_cors_rejects_other_origins(orchestrator_client):
+    resp = orchestrator_client.get("/health", headers={"Origin": "https://evil.example"})
+    assert "Access-Control-Allow-Origin" not in resp.headers
