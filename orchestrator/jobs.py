@@ -28,13 +28,24 @@ DB_CONFIG = {
     "password": os.environ.get("POSTGRES_PASSWORD", "infra_dev_password"),
 }
 
-# How long a job may sit in an active state before we assume whoever
-# owned it is gone. A worker gives up on a device after 30s (tasks.py),
-# so a job still 'running' after 120s means the worker died mid-job.
-# A job still 'pending' after 600s was never picked up (no worker
-# running, or the enqueue to Redis failed after the row was written).
-STALE_RUNNING_SECONDS = int(os.environ.get("STALE_RUNNING_SECONDS", 120))
-STALE_PENDING_SECONDS = int(os.environ.get("STALE_PENDING_SECONDS", 600))
+# --- Retry and recovery settings -------------------------------------------
+#
+# Each job gets up to JOB_MAX_ATTEMPTS attempts. A failed attempt is
+# retried after JOB_RETRY_BASE_SECONDS * 2^(attempt-1) (5s, 10s, ...).
+#
+# A running attempt touches updated_at every HEARTBEAT_SECONDS. If a job
+# has been 'running' without a heartbeat for STALE_RUNNING_SECONDS, its
+# worker is presumed dead and the job is handed to a new attempt. A job
+# 'pending' (and not waiting on a retry delay) for STALE_PENDING_SECONDS
+# never reached a worker, so it's re-enqueued too.
+#
+# Workers sweep for due retries and stale jobs every SWEEP_INTERVAL_SECONDS.
+JOB_MAX_ATTEMPTS = int(os.environ.get("JOB_MAX_ATTEMPTS", 3))
+JOB_RETRY_BASE_SECONDS = float(os.environ.get("JOB_RETRY_BASE_SECONDS", 5))
+STALE_RUNNING_SECONDS = float(os.environ.get("STALE_RUNNING_SECONDS", 30))
+STALE_PENDING_SECONDS = float(os.environ.get("STALE_PENDING_SECONDS", 600))
+HEARTBEAT_SECONDS = STALE_RUNNING_SECONDS / 6
+SWEEP_INTERVAL_SECONDS = max(0.5, min(STALE_RUNNING_SECONDS / 3, 10))
 
 
 def init_db():
@@ -52,6 +63,19 @@ def init_db():
                     created_at TIMESTAMPTZ NOT NULL,
                     updated_at TIMESTAMPTZ NOT NULL
                 )
+            """)
+            # Retry bookkeeping, added after the table first shipped, so
+            # existing databases gain the columns on startup.
+            #   attempts     - which attempt currently owns the job. Every
+            #                  write from a worker is conditioned on it, so
+            #                  a worker presumed dead can't clobber a newer
+            #                  attempt if it turns out to be alive.
+            #   run_after    - set while a retry is waiting out its delay.
+            cur.execute("""
+                ALTER TABLE jobs
+                    ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1,
+                    ADD COLUMN IF NOT EXISTS max_attempts INT NOT NULL DEFAULT 3,
+                    ADD COLUMN IF NOT EXISTS run_after TIMESTAMPTZ
             """)
             # Older databases may already hold several active jobs for one
             # device (from before this guard existed). Keep the newest and
@@ -102,9 +126,10 @@ def create_job(device_id, action, params=None):
         with conn.cursor() as cur:
             try:
                 cur.execute(
-                    """INSERT INTO jobs (id, device_id, action, status, params, result, error, created_at, updated_at)
-                       VALUES (%s, %s, %s, 'pending', %s, NULL, NULL, %s, %s)""",
-                    (job_id, device_id, action, json.dumps(params or {}), now, now),
+                    """INSERT INTO jobs (id, device_id, action, status, params, result, error,
+                                        created_at, updated_at, attempts, max_attempts)
+                       VALUES (%s, %s, %s, 'pending', %s, NULL, NULL, %s, %s, 1, %s)""",
+                    (job_id, device_id, action, json.dumps(params or {}), now, now, JOB_MAX_ATTEMPTS),
                 )
             except psycopg2.errors.UniqueViolation:
                 conn.rollback()
@@ -157,53 +182,149 @@ def list_jobs(device_id=None):
             return [_row_to_dict(r) for r in rows]
 
 
-def fail_stale_jobs(device_id=None):
-    """Mark abandoned 'pending'/'running' jobs as failed so they stop
-    blocking their device forever. Returns the ids of jobs it failed.
-
-    Without this, a worker crash (or a job that never reached a worker)
-    leaves the device permanently rejecting new jobs with 409."""
-    now = _now()
-    running_cutoff = now - timedelta(seconds=STALE_RUNNING_SECONDS)
-    pending_cutoff = now - timedelta(seconds=STALE_PENDING_SECONDS)
-    query = """
-        UPDATE jobs
-        SET status = 'failed',
-            error = CASE status
-                WHEN 'running' THEN 'abandoned: worker stopped reporting progress (likely crashed)'
-                ELSE 'abandoned: never picked up by a worker'
-            END,
-            updated_at = %s
-        WHERE ((status = 'running' AND updated_at < %s)
-            OR (status = 'pending' AND updated_at < %s))
-    """
-    params = [now, running_cutoff, pending_cutoff]
-    if device_id is not None:
-        query += " AND device_id = %s"
-        params.append(device_id)
-    query += " RETURNING id"
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(query, params)
-            ids = [row[0] for row in cur.fetchall()]
-        conn.commit()
-    return ids
-
-
 def has_active_job_for_device(device_id):
-    fail_stale_jobs(device_id)
+    """True if the device has a pending (including waiting to retry) or
+    running job. Run recovery.run_sweep first so dead jobs don't count."""
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id FROM jobs WHERE device_id = %s AND status IN ('pending', 'running') LIMIT 1",
                 (device_id,),
             )
-            row = cur.fetchone()
-            return row is not None
+            return cur.fetchone() is not None
+
+
+# --- Attempt-scoped updates, used by workers ---------------------------------
+#
+# Each of these only takes effect if `attempt` is still the job's current
+# attempt. If a worker stalls long enough to be presumed dead and its job
+# is handed to a new attempt, the old worker's writes become no-ops
+# instead of overwriting the new attempt's progress (a "fencing token").
+
+
+def _fenced_update(sql, params):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            updated = cur.rowcount == 1
+        conn.commit()
+    return updated
+
+
+def claim_job(job_id, attempt):
+    """pending -> running for this attempt. False if the job was already
+    claimed, finished, superseded, or is still waiting out a retry delay."""
+    return _fenced_update(
+        """UPDATE jobs SET status = 'running', updated_at = %s
+           WHERE id = %s AND attempts = %s AND status = 'pending' AND run_after IS NULL""",
+        (_now(), job_id, attempt),
+    )
+
+
+def heartbeat(job_id, attempt):
+    """Tell the sweeper this attempt's worker is alive. False means the
+    attempt no longer owns the job and the worker should stop."""
+    return _fenced_update(
+        "UPDATE jobs SET updated_at = %s WHERE id = %s AND attempts = %s AND status = 'running'",
+        (_now(), job_id, attempt),
+    )
+
+
+def finish_job(job_id, attempt, status, result=None, error=None):
+    """running -> succeeded/failed for this attempt."""
+    return _fenced_update(
+        """UPDATE jobs SET status = %s, result = %s, error = %s, run_after = NULL, updated_at = %s
+           WHERE id = %s AND attempts = %s AND status = 'running'""",
+        (status, json.dumps(result) if result is not None else None, error, _now(), job_id, attempt),
+    )
+
+
+def retry_or_fail(job_id, attempt, error):
+    """End this attempt unsuccessfully: schedule the next attempt after a
+    backoff delay, or fail the job if it's out of attempts. Returns
+    'retrying', 'failed', or None if this attempt no longer owns the job."""
+    delay = JOB_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+    now = _now()
+    if _fenced_update(
+        """UPDATE jobs SET status = 'pending', attempts = attempts + 1, run_after = %s,
+                           error = %s, updated_at = %s
+           WHERE id = %s AND attempts = %s AND status = 'running' AND attempts < max_attempts""",
+        (now + timedelta(seconds=delay), f"attempt {attempt} failed: {error}", now, job_id, attempt),
+    ):
+        return "retrying"
+    if finish_job(job_id, attempt, "failed", error=f"{error} (gave up after {attempt} attempts)"):
+        return "failed"
+    return None
+
+
+# --- Recovery sweep -----------------------------------------------------------
+
+
+def sweep(device_id=None):
+    """Find jobs that need a worker and hand each to a new attempt.
+    Returns the jobs the caller must enqueue (see recovery.run_sweep).
+
+    - Retries whose delay has passed.
+    - Jobs 'running' with no heartbeat for STALE_RUNNING_SECONDS: the
+      worker died. Bumping the attempt fences the old worker out.
+    - Jobs 'pending' for STALE_PENDING_SECONDS: never reached a worker.
+    Abandoned jobs that are out of attempts are failed instead.
+
+    Each step is a single UPDATE ... RETURNING, so if several workers
+    sweep at once, Postgres's row locks ensure each job is handed out
+    by exactly one of them.
+    """
+    now = _now()
+    stale = """(
+        (status = 'running' AND updated_at < %(running_cutoff)s)
+        OR (status = 'pending' AND run_after IS NULL AND updated_at < %(pending_cutoff)s)
+    )"""
+    params = {
+        "now": now,
+        "running_cutoff": now - timedelta(seconds=STALE_RUNNING_SECONDS),
+        "pending_cutoff": now - timedelta(seconds=STALE_PENDING_SECONDS),
+        "device_id": device_id,
+    }
+    device_filter = "AND device_id = %(device_id)s" if device_id is not None else ""
+    returning = "RETURNING id, device_id, action, params, attempts"
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(f"""
+                UPDATE jobs SET status = 'failed', run_after = NULL, updated_at = %(now)s,
+                    error = CASE status
+                        WHEN 'running' THEN 'abandoned: worker stopped responding (likely crashed); out of attempts'
+                        ELSE 'abandoned: never picked up by a worker; out of attempts'
+                    END
+                WHERE {stale} AND attempts >= max_attempts {device_filter}
+            """, params)
+
+            cur.execute(f"""
+                UPDATE jobs SET status = 'pending', attempts = attempts + 1, run_after = NULL,
+                    updated_at = %(now)s,
+                    error = 'attempt ' || attempts || CASE status
+                        WHEN 'running' THEN ' abandoned: worker stopped responding (likely crashed)'
+                        ELSE ' abandoned: never picked up by a worker'
+                    END
+                WHERE {stale} AND attempts < max_attempts {device_filter}
+                {returning}
+            """, params)
+            to_enqueue = cur.fetchall()
+
+            cur.execute(f"""
+                UPDATE jobs SET run_after = NULL, updated_at = %(now)s
+                WHERE status = 'pending' AND run_after <= %(now)s {device_filter}
+                {returning}
+            """, params)
+            to_enqueue += cur.fetchall()
+        conn.commit()
+    return [dict(r) for r in to_enqueue]
 
 
 def _row_to_dict(row):
     d = dict(row)
     d["created_at"] = d["created_at"].isoformat() if d["created_at"] else None
     d["updated_at"] = d["updated_at"].isoformat() if d["updated_at"] else None
+    if d.get("run_after"):
+        d["run_after"] = d["run_after"].isoformat()
     return d

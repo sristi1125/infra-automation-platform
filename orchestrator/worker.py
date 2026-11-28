@@ -13,33 +13,41 @@ background thread inside the API process could never do safely.
 Uses SimpleWorker instead of RQ's default Worker class because the
 default relies on os.fork(), which doesn't exist on Windows. SimpleWorker
 runs jobs directly in this process instead of forking a subprocess per
-job - the right choice here since we're not running many workers in
-parallel yet.
+job.
+
+Alongside the queue, each worker runs a recovery sweep on a background
+thread (see recovery.py): it enqueues retries whose backoff delay has
+passed, and takes over jobs whose worker crashed. Every worker sweeps,
+so recovery keeps working as long as any one worker is alive.
 
 Run with: python worker.py
 """
 
-import os
-from redis import Redis
-from rq import SimpleWorker, Queue
+import threading
+import time
+
+from rq import SimpleWorker
 
 import jobs
+import recovery
+from job_queue import QUEUE_NAME, redis_conn, task_queue
 
-redis_conn = Redis(
-    host=os.environ.get("REDIS_HOST", "localhost"),
-    port=int(os.environ.get("REDIS_PORT", 6379)),
-    db=int(os.environ.get("REDIS_DB", 0)),
-)
+
+def sweep_forever():
+    while True:
+        try:
+            enqueued = recovery.run_sweep(task_queue)
+            if enqueued:
+                print(f"Recovery: enqueued {len(enqueued)} job(s) for another attempt: {', '.join(enqueued)}")
+        except Exception as e:  # keep sweeping through DB/Redis blips
+            print(f"Recovery sweep failed, will retry: {e}")
+        time.sleep(jobs.SWEEP_INTERVAL_SECONDS)
+
 
 if __name__ == "__main__":
-    # If a previous worker crashed mid-job, its jobs are still marked
-    # 'running'. Clear out any that are past the stale threshold so
-    # their devices accept new work again.
-    reaped = jobs.fail_stale_jobs()
-    if reaped:
-        print(f"Marked {len(reaped)} abandoned job(s) as failed: {', '.join(reaped)}")
+    jobs.init_db()
+    threading.Thread(target=sweep_forever, daemon=True, name="recovery-sweep").start()
 
-    queue = Queue("firmware_upgrades", connection=redis_conn)
-    worker = SimpleWorker([queue], connection=redis_conn)
-    print("Worker started, listening on queue: firmware_upgrades")
+    worker = SimpleWorker([task_queue], connection=redis_conn)
+    print(f"Worker started, listening on queue: {QUEUE_NAME}")
     worker.work()

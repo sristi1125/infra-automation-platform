@@ -305,43 +305,45 @@ def test_fresh_running_job_still_blocks(orchestrator_client):
     assert jobs.get_job(job_id)["status"] == "running"
 
 
-def test_abandoned_running_job_is_failed_and_unblocks_device(orchestrator_client):
+def _set_attempts(job_id, attempts):
+    import jobs
+    with jobs.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE jobs SET attempts = %s WHERE id = %s", (attempts, job_id))
+        conn.commit()
+
+
+def test_abandoned_job_is_retried_and_device_stays_busy(orchestrator_client, monkeypatch):
+    """A job whose worker crashed is handed to a new attempt when someone
+    next tries to use the device. The job is still in flight, so the new
+    request is turned away."""
+    import app as orchestrator_app
+    import jobs
+    enqueued = []
+    monkeypatch.setattr(orchestrator_app.task_queue, "enqueue", lambda f, *a, **k: enqueued.append(a))
+
+    job_id = _insert_job("switch-1", "running", age_seconds=jobs.STALE_RUNNING_SECONDS + 10)
+    resp = orchestrator_client.post("/devices/switch-1/firmware", json={"target_version": "3.0.0"})
+
+    assert resp.status_code == 409
+    job = jobs.get_job(job_id)
+    assert (job["status"], job["attempts"]) == ("pending", 2)
+    assert "crashed" in job["error"]
+    assert enqueued == [(job_id, "switch-1", "1.0.0", 2)]
+
+
+def test_abandoned_job_out_of_attempts_fails_and_unblocks_device(orchestrator_client):
     import jobs
     _wait_until_simulator_idle("switch-1")
     job_id = _insert_job("switch-1", "running", age_seconds=jobs.STALE_RUNNING_SECONDS + 10)
+    _set_attempts(job_id, jobs.JOB_MAX_ATTEMPTS)
 
     resp = orchestrator_client.post("/devices/switch-1/firmware", json={"target_version": "3.0.0"})
+
     assert resp.status_code == 202
-
     stale = jobs.get_job(job_id)
     assert stale["status"] == "failed"
-    assert "crashed" in stale["error"]
-
-
-def test_never_picked_up_pending_job_is_failed(orchestrator_client):
-    import jobs
-    job_id = _insert_job("pdu-1", "pending", age_seconds=jobs.STALE_PENDING_SECONDS + 10)
-    assert not jobs.has_active_job_for_device("pdu-1")
-    stale = jobs.get_job(job_id)
-    assert stale["status"] == "failed"
-    assert "never picked up" in stale["error"]
-
-
-def test_pending_job_younger_than_pending_timeout_not_reaped(orchestrator_client):
-    """Pending gets a longer grace period than running: a job can wait
-    in the queue behind others, so 'old for running' isn't 'old for pending'."""
-    import jobs
-    job_id = _insert_job("pdu-1", "pending", age_seconds=jobs.STALE_RUNNING_SECONDS + 10)
-    assert jobs.has_active_job_for_device("pdu-1")
-    assert jobs.get_job(job_id)["status"] == "pending"
-
-
-def test_fail_stale_jobs_only_touches_requested_device(orchestrator_client):
-    import jobs
-    other = _insert_job("pdu-1", "running", age_seconds=jobs.STALE_RUNNING_SECONDS + 10)
-    jobs.fail_stale_jobs("switch-1")
-    assert jobs.get_job(other)["status"] == "running"
-    assert jobs.fail_stale_jobs() == [other]
+    assert "out of attempts" in stale["error"]
 
 
 # --- One active job per device, enforced by the database --------------------

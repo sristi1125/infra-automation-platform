@@ -36,7 +36,7 @@ class DeviceClient(ABC):
     """Abstract interface every device client must implement."""
 
     @abstractmethod
-    def get_status(self, device_id: str) -> dict:
+    def get_status(self, device_id: str, use_cache: bool = True) -> dict:
         ...
 
     @abstractmethod
@@ -142,10 +142,14 @@ class SimulatorDeviceClient(DeviceClient):
     def list_devices(self) -> list:
         return self._request("GET", "/devices")
 
-    def get_status(self, device_id: str) -> dict:
-        cached = get_cached_status(device_id)
-        if cached is not None:
-            return cached
+    def get_status(self, device_id: str, use_cache: bool = True) -> dict:
+        """use_cache=False reads the device directly (still refreshing the
+        cache) - for callers that must see the latest state, like a job
+        deciding whether an upgrade has finished."""
+        if use_cache:
+            cached = get_cached_status(device_id)
+            if cached is not None:
+                return cached
 
         result = self._request("GET", f"/devices/{device_id}/status", device_id=device_id)
         set_cached_status(device_id, result)

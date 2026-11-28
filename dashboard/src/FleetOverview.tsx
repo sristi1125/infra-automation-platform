@@ -19,6 +19,20 @@ interface Job {
   action: string;
   status: string;
   params: Record<string, unknown>;
+  attempts: number;
+  max_attempts: number;
+  run_after: string | null;
+  error: string | null;
+}
+
+function jobLabel(job: Job): string {
+  if (job.status === "pending" && job.run_after) {
+    return `retrying · ${job.attempts}/${job.max_attempts}`;
+  }
+  if (job.attempts > 1 && (job.status === "pending" || job.status === "running")) {
+    return `${job.status} · ${job.attempts}/${job.max_attempts}`;
+  }
+  return job.status;
 }
 
 interface DeviceSummaryEntry {
@@ -126,10 +140,10 @@ function FleetOverview() {
                 </div>
               )}
               {entry.latest_job && (
-                <div className="detail-row">
+                <div className="detail-row" title={entry.latest_job.error ?? undefined}>
                   <span className="detail-label">Last job</span>
                   <StatusBadge
-                    label={entry.latest_job.status}
+                    label={jobLabel(entry.latest_job)}
                     tone={entry.latest_job.status === "succeeded" ? "good" : entry.latest_job.status === "failed" ? "bad" : "neutral"}
                   />
                 </div>
