@@ -3,7 +3,7 @@
 A full-stack platform for automating firmware upgrades, power control, and
 resets across a fleet of network devices (switches, PDUs), built like a
 real distributed system: a stateless orchestrator API, a Redis-backed job
-queue, independently scalable workers, and a React dashboard.
+queue, independently scalable workers, and an Electron desktop dashboard.
 
 It's hardware-free by design. A simulator (`simulator/fake_server.py`)
 stands in for real devices, including slow multi-stage firmware upgrades
@@ -14,8 +14,8 @@ locally. Swapping in a real device driver means writing a new
 ## Architecture
 
 ```
-  Dashboard (React) ──▶ Orchestrator API (Flask, stateless) ──▶ Redis queue (RQ)
-       :5173                  :5000                                  │
+  Dashboard (Electron) ─▶ Orchestrator API (Flask, stateless) ─▶ Redis queue (RQ)
+                              :5000                                  │
                                 │                                    ▼
                                 │                               Worker(s)
                                 ▼                                    │
@@ -39,7 +39,7 @@ locally. Swapping in a real device driver means writing a new
 | Audit log | `orchestrator/audit.py` | Who did what, to which device, with what result. |
 | Metrics & logs | `orchestrator/metrics.py`, `logging_setup.py` | Counters and latency histograms shared by all processes via Redis; JSON logs with request ids. |
 | Database | `orchestrator/db.py` | Per-process Postgres connection pool shared by jobs and the audit log. |
-| Dashboard | `dashboard/` | React + Vite: fleet overview, device detail, audit log, login. |
+| Dashboard | `dashboard/` | Electron desktop app (React + Vite UI): fleet overview, device detail, audit log, login. |
 | Simulator | `simulator/fake_server.py` | Fake switches and PDUs with realistic upgrade timing and chaos injection. |
 
 ### How job safety works
@@ -141,8 +141,14 @@ pip install -r orchestrator/requirements.txt
 cd simulator && python fake_server.py      # devices on :5001
 cd orchestrator && python app.py           # API on :5000
 cd orchestrator && python worker.py        # start a second one to see jobs spread out
-cd dashboard && npm install && npm run dev # dashboard on :5173
+cd dashboard && npm install && npm run app # dashboard (Electron desktop app)
 ```
+
+`npm run app` builds the dashboard and opens it in Electron. While working
+on the UI, run `npm run dev` in one terminal and `npm run app:dev` in
+another: Electron then loads the Vite dev server, so changes appear
+instantly. The same UI also works in a browser at http://localhost:5173
+while `npm run dev` is running.
 
 Logs are JSON lines, which suit log tooling but are hard to read in a
 terminal. For local work, set `LOG_FORMAT=text` (PowerShell:
@@ -153,7 +159,7 @@ On Windows, `start-all.ps1` opens the backend services in separate windows
 
 ### 4. Try it
 
-Log in to the dashboard at http://localhost:5173 with `operator` /
+Log in to the dashboard with `operator` /
 `operator123` (can act) or `viewer` / `viewer123` (read-only).
 
 Or call the API directly with a dev API key:
@@ -247,6 +253,7 @@ simulator over HTTP, not mocks.
 | `LOG_FORMAT` | `json` | `json`, or `text` for readable local output |
 | `LOG_LEVEL` | `INFO` | Minimum log level |
 | `SIM_SWITCHES` / `SIM_PDUS` | `1` / `1` | Simulator fleet size |
+| `DASHBOARD_ORIGINS` | `http://localhost:5173,app://dashboard` | Origins allowed to call the API (browser dev server, Electron app) |
 
 ## Roadmap
 

@@ -21,9 +21,9 @@ after checking a username/password, so the dashboard never has to store
 permanent API keys. Actions that change state are also recorded in the
 audit log (see audit.py) - who did what, on which device, and the result.
 
-CORS is enabled specifically for the dashboard's dev server
-(localhost:5173), so the browser allows the React app to call this API
-even though they run on different ports.
+CORS is enabled only for the dashboard's origins (the Vite dev server and
+the Electron app), so the React app can call this API even though it's
+served from a different origin.
 """
 
 import logging
@@ -48,7 +48,12 @@ configure_logging("api")
 log = logging.getLogger("api")
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "http://localhost:5173"}}, expose_headers=["X-Request-ID"])
+# The dashboard calls this API from the Vite dev server in a browser, or
+# from the Electron app's own app://dashboard origin.
+DASHBOARD_ORIGINS = os.environ.get(
+    "DASHBOARD_ORIGINS", "http://localhost:5173,app://dashboard"
+).split(",")
+CORS(app, resources={r"/*": {"origins": DASHBOARD_ORIGINS}}, expose_headers=["X-Request-ID"])
 jobs.init_db()
 audit.init_db()
 
