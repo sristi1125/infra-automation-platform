@@ -17,6 +17,11 @@ Every request goes through, in order: a rate limiter (protects against
 too many requests too quickly), a circuit breaker (fails fast if a
 device has been consistently failing), then the actual HTTP call with
 retries. Status reads are also cached briefly in Redis.
+
+Only signs of an unhealthy device - unreachable, timed out, or a 5xx
+response - are retried and count toward opening the circuit. A 4xx
+means the device answered but rejected the request, so it's raised
+immediately and counts as the device being reachable.
 """
 
 from abc import ABC, abstractmethod
@@ -71,6 +76,13 @@ class RateLimitedError(DeviceClientError):
         super().__init__(f"rate limit exceeded for device '{device_id}' - slow down", status_code=429)
 
 
+def _error_detail(resp):
+    try:
+        return resp.json().get("error", resp.text)
+    except ValueError:
+        return resp.text
+
+
 class SimulatorDeviceClient(DeviceClient):
     """Talks to fake_server.py over HTTP. This stands in for a real
     device driver until real hardware is available."""
@@ -99,20 +111,21 @@ class SimulatorDeviceClient(DeviceClient):
             except requests.exceptions.Timeout:
                 last_error = DeviceClientError(f"device simulator timed out: {url}")
             else:
-                if resp.status_code == 503:
-                    try:
-                        detail = resp.json().get("error", resp.text)
-                    except ValueError:
-                        detail = resp.text
-                    last_error = DeviceClientError(detail, status_code=503)
+                if resp.status_code >= 500:
+                    # The device is struggling: worth retrying, and it
+                    # counts against the device's health.
+                    last_error = DeviceClientError(_error_detail(resp), status_code=resp.status_code)
                 elif resp.status_code >= 400:
-                    try:
-                        detail = resp.json().get("error", resp.text)
-                    except ValueError:
-                        detail = resp.text
+                    # The device answered and rejected the request (bad
+                    # input, unknown device, upgrade already running).
+                    # That's a problem with the request, not the device:
+                    # retrying won't help, and it mustn't trip the
+                    # breaker, or a few bad requests would mark a healthy
+                    # device as down. It does prove the device is
+                    # reachable, so it counts as a success.
                     if device_id:
-                        circuit_breaker.record_failure(device_id)
-                    raise DeviceClientError(detail, status_code=resp.status_code)
+                        circuit_breaker.record_success(device_id)
+                    raise DeviceClientError(_error_detail(resp), status_code=resp.status_code)
                 else:
                     if device_id:
                         circuit_breaker.record_success(device_id)

@@ -55,6 +55,26 @@ locally. Swapping in a real device driver means writing a new
   released. If the queue is unreachable, the job is marked `failed` and
   the API returns `503`.
 
+### How device failures are handled
+
+- **Retries with backoff.** Device calls that fail because the device is
+  unreachable, times out, or returns a 5xx error are retried up to 3 times
+  (0.5s, 1s, 2s). A 4xx means the device answered and rejected the
+  request, so it's returned immediately and never retried.
+- **Shared circuit breaker.** After 5 consecutive device failures the
+  circuit opens and calls to that device fail fast with `503` instead of
+  waiting on timeouts. After a 30s cooldown, exactly one probe request is
+  let through: success closes the circuit, failure re-opens it. Breaker
+  state lives in Redis, so the API and every worker agree on which
+  devices are down. `/devices/summary` reports it, and the dashboard
+  shows a "Paused" badge on affected devices.
+- **Shared rate limit.** Each device gets a token bucket in Redis (bursts
+  of 10, refilling at 2 requests/second) across all processes.
+- **Atomic under concurrency.** Breaker and rate-limit updates each run as
+  a single Lua script in Redis, so simultaneous callers can't lose
+  failure counts, both claim the probe, or overspend tokens. Scripts use
+  Redis's clock, so hosts with skewed clocks still agree on timing.
+
 ## Running locally
 
 ### Prerequisites
@@ -121,7 +141,7 @@ an `X-Session-Token` header holding a token from `/login`.
 | GET | `/health` | none | Liveness check |
 | POST | `/login` | none | Exchange username/password for a session token |
 | GET | `/devices` | viewer | List devices |
-| GET | `/devices/summary` | viewer | Every device's status plus its latest job |
+| GET | `/devices/summary` | viewer | Every device's status, latest job, and circuit state (`closed` / `open` / `half_open`) |
 | GET | `/devices/<id>/status` | viewer | One device's status (cached 5s) |
 | POST | `/devices/<id>/power` | operator | `{"power": "on" \| "off"}` |
 | POST | `/devices/batch/power` | operator | `{"device_ids": [...], "power": ...}`, reports per-device results |
@@ -153,6 +173,8 @@ simulator over HTTP, not mocks.
 | `SIMULATOR_URL` | `http://localhost:5001` | Where the device client sends requests |
 | `STALE_RUNNING_SECONDS` | `120` | When a `running` job counts as abandoned |
 | `STALE_PENDING_SECONDS` | `600` | When a `pending` job counts as abandoned |
+| `CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive device failures before the circuit opens |
+| `CIRCUIT_COOLDOWN_SECONDS` | `30` | How long an open circuit waits before probing the device |
 
 ## Roadmap
 

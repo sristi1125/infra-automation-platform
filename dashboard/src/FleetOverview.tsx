@@ -24,7 +24,14 @@ interface Job {
 interface DeviceSummaryEntry {
   device: Device;
   latest_job: Job | null;
+  circuit: "closed" | "open" | "half_open";
 }
+
+const CIRCUIT_LABELS: Record<DeviceSummaryEntry["circuit"], string> = {
+  closed: "ok",
+  open: "paused",
+  half_open: "testing",
+};
 
 function StatusBadge({ label, tone }: { label: string; tone: "good" | "bad" | "neutral" }) {
   return <span className={`badge badge-${tone}`}>{label}</span>;
@@ -106,6 +113,18 @@ function FleetOverview() {
                 <span className="detail-label">Firmware</span>
                 <span className="detail-value">{entry.device.firmware_version}</span>
               </div>
+              {entry.circuit !== "closed" && (
+                <div
+                  className="detail-row"
+                  title="Too many recent failures: the system is pausing requests to this device and will retry automatically."
+                >
+                  <span className="detail-label">Commands</span>
+                  <StatusBadge
+                    label={CIRCUIT_LABELS[entry.circuit]}
+                    tone={entry.circuit === "open" ? "bad" : "neutral"}
+                  />
+                </div>
+              )}
               {entry.latest_job && (
                 <div className="detail-row">
                   <span className="detail-label">Last job</span>
