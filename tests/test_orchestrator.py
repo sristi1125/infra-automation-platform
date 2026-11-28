@@ -425,3 +425,16 @@ def test_init_db_resolves_preexisting_duplicate_active_jobs(orchestrator_client)
     assert jobs.get_job("new")["status"] == "pending"
     assert jobs.get_job("old")["status"] == "failed"
     assert "superseded" in jobs.get_job("old")["error"]
+
+
+def test_devices_summary_reports_circuit_state(orchestrator_client):
+    """The summary exposes each device's breaker state, so the dashboard
+    can show which devices the system is currently refusing to contact."""
+    from circuit_breaker import circuit_breaker
+    for _ in range(circuit_breaker.failure_threshold):
+        circuit_breaker.record_failure("pdu-1")
+
+    data = orchestrator_client.get("/devices/summary").get_json()
+    circuits = {e["device"]["id"]: e["circuit"] for e in data}
+    assert circuits["pdu-1"] == "open"
+    assert circuits["switch-1"] == "closed"

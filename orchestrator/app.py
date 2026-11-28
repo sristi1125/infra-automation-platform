@@ -30,6 +30,7 @@ import os
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from device_client import SimulatorDeviceClient, DeviceClientError
+from circuit_breaker import circuit_breaker
 from redis import Redis
 from rq import Queue
 import jobs
@@ -249,6 +250,8 @@ def devices_summary():
         summary.append({
             "device": device,
             "latest_job": latest_job,
+            # closed / open / half_open, shared by the API and all workers
+            "circuit": circuit_breaker.get_status(device["id"])["state"],
         })
 
     return jsonify(summary)
