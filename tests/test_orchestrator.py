@@ -530,3 +530,33 @@ def test_cors_allows_dashboard_origins(orchestrator_client, origin):
 def test_cors_rejects_other_origins(orchestrator_client):
     resp = orchestrator_client.get("/health", headers={"Origin": "https://evil.example"})
     assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+# --- Device errors map to meaningful HTTP statuses ------------------------------
+
+
+def test_rate_limited_device_call_returns_429_not_502(orchestrator_client, monkeypatch):
+    import device_client as dc
+    monkeypatch.setattr(dc, "rate_limiter_allow", lambda device_id: False)
+    resp = orchestrator_client.get("/devices/switch-1/status")
+    assert resp.status_code == 429
+    assert resp.headers["Retry-After"] == "1"
+
+
+def test_open_circuit_returns_503_with_retry_after(orchestrator_client):
+    from circuit_breaker import circuit_breaker
+    for _ in range(circuit_breaker.failure_threshold):
+        circuit_breaker.record_failure("pdu-1")
+    resp = orchestrator_client.post("/devices/pdu-1/reset")
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == str(int(circuit_breaker.cooldown_seconds))
+
+
+def test_failing_device_returns_502(orchestrator_client, monkeypatch):
+    import app as orchestrator_app
+    from device_client import DeviceClientError
+
+    def unreachable(*a, **k):
+        raise DeviceClientError("could not reach device")
+    monkeypatch.setattr(orchestrator_app.device_client, "reset", unreachable)
+    assert orchestrator_client.post("/devices/pdu-1/reset").status_code == 502

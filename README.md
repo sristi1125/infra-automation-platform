@@ -118,23 +118,46 @@ locally. Swapping in a real device driver means writing a new
   [`docs/resilience-test.md`](docs/resilience-test.md).
 - **Load tested.** `scripts/load_test.py` found the fleet summary endpoint
   taking 1.1s under load (an N+1 query plus a new database connection per
-  query). After the fix: 3.8× the throughput, summary p50 down to 207ms.
+  query). After fixing that and running the API as 4 processes in Docker:
+  82 → 529 requests/second, summary p50 1129ms → 95ms, zero errors.
   Full results in [`docs/load-test.md`](docs/load-test.md).
 
 ## Running locally
 
 ### Prerequisites
-- Python 3.11+
-- Node.js 20+ (dashboard only)
-- Docker Desktop (for Postgres + Redis)
+- Docker Desktop
+- Node.js 20+ (for the dashboard)
+- Python 3.11+ (only to run services outside Docker, or the test scripts)
 
-### 1. Start Postgres and Redis
+### Option A: everything in Docker (recommended)
 
 ```bash
-docker compose up -d
+docker compose up --build
 ```
 
-### 2. Install Python dependencies
+That starts Postgres, Redis, the simulator (:5001), the API (:5000,
+gunicorn with 4 processes) and 2 workers, each waiting for what it depends
+on to be healthy. More workers: `docker compose up --build --scale worker=4`.
+A bigger simulated fleet: set `SIM_SWITCHES=10` and `SIM_PDUS=10` in the
+environment first. Stop with `docker compose down` (add `-v` to also wipe
+the database).
+
+Then open the dashboard (a desktop app, so it runs outside Docker):
+
+```bash
+cd dashboard && npm install && npm run app
+```
+
+### Option B: run the Python services yourself
+
+Useful while changing the backend code. Start only Postgres and Redis in
+Docker:
+
+```bash
+docker compose up -d postgres redis
+```
+
+Install dependencies:
 
 ```bash
 python -m venv .venv
@@ -143,14 +166,19 @@ python -m venv .venv
 pip install -r orchestrator/requirements.txt
 ```
 
-### 3. Start the services (one terminal each)
+Start each service in its own terminal:
 
 ```bash
 cd simulator && python fake_server.py      # devices on :5001
-cd orchestrator && python app.py           # API on :5000
+cd orchestrator && python app.py           # API on :5000 (Flask dev server)
 cd orchestrator && python worker.py        # start a second one to see jobs spread out
 cd dashboard && npm install && npm run app # dashboard (Electron desktop app)
 ```
+
+On Windows, `start-all.ps1` does this for the backend in separate windows
+(edit `$root` at the top to point at your checkout first).
+
+### Dashboard development
 
 `npm run app` builds the dashboard and opens it in Electron. While working
 on the UI, run `npm run dev` in one terminal and `npm run app:dev` in
@@ -158,12 +186,13 @@ another: Electron then loads the Vite dev server, so changes appear
 instantly. The same UI also works in a browser at http://localhost:5173
 while `npm run dev` is running.
 
-Logs are JSON lines, which suit log tooling but are hard to read in a
-terminal. For local work, set `LOG_FORMAT=text` (PowerShell:
-`$env:LOG_FORMAT="text"`) before starting the API and workers.
+### Logs
 
-On Windows, `start-all.ps1` opens the backend services in separate windows
-(edit `$root` at the top to point at your checkout first).
+Logs are JSON lines, which suit log tooling but are hard to read in a
+terminal. For readable output set `LOG_FORMAT=text` (PowerShell:
+`$env:LOG_FORMAT="text"`) before starting the API and workers, or before
+`docker compose up`. In Docker, follow them with
+`docker compose logs -f api worker`.
 
 ### 4. Try it
 
@@ -253,7 +282,7 @@ results.
 
 ## Tests
 
-Postgres and Redis must be running (`docker compose up -d`).
+Postgres and Redis must be running (`docker compose up -d postgres redis`, or the full stack).
 
 ```bash
 pytest tests/ -v
