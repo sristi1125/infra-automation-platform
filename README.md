@@ -11,6 +11,28 @@ and injectable failures, so everything can be developed and tested
 locally. Swapping in a real device driver means writing a new
 `DeviceClient` implementation; the orchestrator doesn't change.
 
+## Demo
+
+![Walkthrough of the dashboard: sign in, live fleet, a firmware upgrade, a device outage isolated by the circuit breaker, recovery, and the audit log](docs/demo/demo.gif)
+
+A real session in the Electron dashboard, against the running API,
+workers, and simulator (8 devices, 2 workers). Nothing is mocked.
+[Full-quality video (MP4)](docs/demo/demo.mp4).
+
+1. **Sign in** as an operator. Viewers get a read-only dashboard.
+2. **Fleet overview, live.** A teammate starts 3 firmware upgrades; workers
+   pick them up from the queue and the cards go *updating → succeeded*.
+3. **Upgrade a device yourself.** The API queues a job and returns
+   immediately; a worker drives the upgrade on the device while the page
+   follows along. Then a power toggle, a direct command.
+4. **A device goes down.** After 5 consecutive failures its circuit
+   breaker opens: the card turns red ("Paused") and calls to it fail fast
+   instead of piling up. The rest of the fleet keeps working.
+5. **It comes back.** After the cooldown one test request goes through,
+   the circuit closes, and the device is back to normal on its own.
+6. **Audit log.** Every action, who did it, which device, and the result,
+   including the failed calls during the outage.
+
 ## Architecture
 
 ```
@@ -186,6 +208,15 @@ another: Electron then loads the Vite dev server, so changes appear
 instantly. The same UI also works in a browser at http://localhost:5173
 while `npm run dev` is running.
 
+The dashboard signs in with a username and password and uses the
+session's role: operators can power-cycle, reset, and upgrade devices;
+viewers can only look. It never holds an API key. Pages refresh every
+2-3 seconds, so upgrades and outages show up as they happen.
+
+It talks to `http://localhost:5000` by default. To point it at an API
+elsewhere (e.g. a deployed one), build with
+`VITE_API_URL=https://your-api.example.com npm run app`.
+
 ### Logs
 
 Logs are JSON lines, which suit log tooling but are hard to read in a
@@ -197,7 +228,8 @@ terminal. For readable output set `LOG_FORMAT=text` (PowerShell:
 ### 4. Try it
 
 Log in to the dashboard with `operator` /
-`operator123` (can act) or `viewer` / `viewer123` (read-only).
+`operator123` (can act) or `viewer` / `viewer123` (read-only). Open a
+device to upgrade its firmware and watch the job run.
 
 Or call the API directly with a dev API key:
 
@@ -237,6 +269,7 @@ an `X-Session-Token` header holding a token from `/login`.
 |---|---|---|---|
 | GET | `/health` | none | Liveness check |
 | POST | `/login` | none | Exchange username/password for a session token |
+| POST | `/logout` | none | End the session in `X-Session-Token` |
 | GET | `/devices` | viewer | List devices |
 | GET | `/devices/summary` | viewer | Every device's status, latest job, and circuit state (`closed` / `open` / `half_open`) |
 | GET | `/devices/<id>/status` | viewer | One device's status (cached 5s) |
@@ -244,6 +277,7 @@ an `X-Session-Token` header holding a token from `/login`.
 | POST | `/devices/batch/power` | operator | `{"device_ids": [...], "power": ...}`, reports per-device results |
 | POST | `/devices/<id>/reset` | operator | Reset a device |
 | POST | `/devices/<id>/firmware` | operator | `{"target_version": ...}`, returns `202` with a job |
+| GET | `/devices/<id>/jobs` | viewer | A device's recent jobs, newest first (`?limit=`, default 10) |
 | GET | `/jobs/<job_id>` | viewer | Job status |
 | GET | `/audit-log` | viewer | Audit trail, filter with `?device_id=` |
 | GET | `/metrics` | viewer | Prometheus metrics |

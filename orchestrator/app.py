@@ -26,6 +26,7 @@ the Electron app), so the React app can call this API even though it's
 served from a different origin.
 """
 
+import hmac
 import logging
 import os
 import re
@@ -138,11 +139,23 @@ def login():
 
     from auth import USERS, create_session
     user = USERS.get(username)
-    if user is None or user["password"] != password:
+    # compare_digest takes the same time whether the first or last
+    # character differs, so response timing doesn't leak the password.
+    if user is None or not hmac.compare_digest(str(user["password"]), str(password)):
         return jsonify({"error": "invalid username or password"}), 401
 
     token = create_session(redis_conn, username, user["role"])
     return jsonify({"token": token, "role": user["role"], "username": username})
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    """Ends the caller's session immediately, rather than leaving the
+    token valid until it expires."""
+    token = request.headers.get("X-Session-Token")
+    if token:
+        redis_conn.delete(f"session:{token}")
+    return jsonify({"status": "logged out"})
 
 
 @app.route("/devices", methods=["GET"])
@@ -281,6 +294,17 @@ def upgrade_firmware(device_id):
 
     audit.log_action(request.actor, "firmware_upgrade", device_id, {"target_version": target_version, "job_id": job["id"]}, result="started")
     return jsonify(job), 202
+
+
+@app.route("/devices/<device_id>/jobs", methods=["GET"])
+@require_role("viewer")
+def device_jobs(device_id):
+    """A device's most recent jobs, newest first (?limit=, default 10, max 100)."""
+    try:
+        limit = min(max(int(request.args.get("limit", 10)), 1), 100)
+    except ValueError:
+        return jsonify({"error": "limit must be a number"}), 400
+    return jsonify(jobs.list_jobs(device_id=device_id, limit=limit))
 
 
 @app.route("/jobs/<job_id>", methods=["GET"])

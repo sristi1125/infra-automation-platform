@@ -560,3 +560,48 @@ def test_failing_device_returns_502(orchestrator_client, monkeypatch):
         raise DeviceClientError("could not reach device")
     monkeypatch.setattr(orchestrator_app.device_client, "reset", unreachable)
     assert orchestrator_client.post("/devices/pdu-1/reset").status_code == 502
+
+
+# --- Dashboard support: login sessions, logout, device job history ---------------
+
+
+def _login(client, username="operator", password="operator123"):
+    return client._client.post("/login", json={"username": username, "password": password})
+
+
+def test_session_token_from_login_authorizes_requests(orchestrator_client):
+    token = _login(orchestrator_client).get_json()["token"]
+    resp = orchestrator_client._client.get("/devices", headers={"X-Session-Token": token})
+    assert resp.status_code == 200
+
+
+def test_wrong_password_rejected(orchestrator_client):
+    assert _login(orchestrator_client, password="nope").status_code == 401
+
+
+def test_viewer_session_cannot_act(orchestrator_client):
+    token = _login(orchestrator_client, "viewer", "viewer123").get_json()["token"]
+    resp = orchestrator_client._client.post(
+        "/devices/pdu-1/reset", headers={"X-Session-Token": token}
+    )
+    assert resp.status_code == 403
+
+
+def test_logout_ends_the_session(orchestrator_client):
+    token = _login(orchestrator_client).get_json()["token"]
+    headers = {"X-Session-Token": token}
+    assert orchestrator_client._client.post("/logout", headers=headers).status_code == 200
+    assert orchestrator_client._client.get("/devices", headers=headers).status_code == 401
+
+
+def test_device_jobs_returns_newest_first_with_limit(orchestrator_client):
+    import jobs
+    first = jobs.create_job("pdu-1", "firmware_upgrade", {"target_version": "1"})
+    jobs.update_job(first["id"], "succeeded")
+    second = jobs.create_job("pdu-1", "firmware_upgrade", {"target_version": "2"})
+    jobs.create_job("switch-1", "firmware_upgrade", {"target_version": "3"})
+
+    data = orchestrator_client.get("/devices/pdu-1/jobs").get_json()
+    assert [j["id"] for j in data] == [second["id"], first["id"]]
+    assert len(orchestrator_client.get("/devices/pdu-1/jobs?limit=1").get_json()) == 1
+    assert orchestrator_client.get("/devices/pdu-1/jobs?limit=x").status_code == 400
