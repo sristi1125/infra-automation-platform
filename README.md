@@ -11,6 +11,28 @@ and injectable failures, so everything can be developed and tested
 locally. Swapping in a real device driver means writing a new
 `DeviceClient` implementation; the orchestrator doesn't change.
 
+## Demo
+
+![Walkthrough of the dashboard: sign in, live fleet, a firmware upgrade, a device outage isolated by the circuit breaker, recovery, and the audit log](docs/demo/demo.gif)
+
+A real session in the Electron dashboard, against the running API,
+workers, and simulator (8 devices, 2 workers). Nothing is mocked.
+[Full-quality video (MP4)](docs/demo/demo.mp4).
+
+1. **Sign in** as an operator. Viewers get a read-only dashboard.
+2. **Fleet overview, live.** A teammate starts 3 firmware upgrades; workers
+   pick them up from the queue and the cards go *updating → succeeded*.
+3. **Upgrade a device yourself.** The API queues a job and returns
+   immediately; a worker drives the upgrade on the device while the page
+   follows along. Then a power toggle, a direct command.
+4. **A device goes down.** After 5 consecutive failures its circuit
+   breaker opens: the card turns red ("Paused") and calls to it fail fast
+   instead of piling up. The rest of the fleet keeps working.
+5. **It comes back.** After the cooldown one test request goes through,
+   the circuit closes, and the device is back to normal on its own.
+6. **Audit log.** Every action, who did it, which device, and the result,
+   including the failed calls during the outage.
+
 ## Architecture
 
 ```
@@ -78,8 +100,9 @@ locally. Swapping in a real device driver means writing a new
 
 - **Retries with backoff.** Device calls that fail because the device is
   unreachable, times out, or returns a 5xx error are retried up to 3 times
-  (0.5s, 1s, 2s). A 4xx means the device answered and rejected the
-  request, so it's returned immediately and never retried.
+  (0.5s, 1s, 2s). A 429 is retried after the device's `Retry-After`
+  (capped at 5s). Any other 4xx means the device answered and rejected
+  the request, so it's returned immediately and never retried.
 - **Shared circuit breaker.** After 5 consecutive device failures the
   circuit opens and calls to that device fail fast with `503` instead of
   waiting on timeouts. After a 30s cooldown, exactly one probe request is
@@ -108,25 +131,55 @@ locally. Swapping in a real device driver means writing a new
   fields like `job_id`, `device_id`, `attempt`, `duration_ms`. Each API
   request gets an id, returned in the `X-Request-ID` header and attached
   to its log lines; callers can pass their own.
+- **Resilience tested.** `scripts/resilience_test.py` runs 250 firmware
+  jobs under injected 503s, timeouts, dropped connections and rate
+  limits, kills a worker mid-run, and takes one device down for 40s. In
+  two runs, all 500 jobs succeeded, the breaker isolated only the dead
+  device, and every guarantee held (no job lost or stuck, no device
+  running two jobs at once). Details in
+  [`docs/resilience-test.md`](docs/resilience-test.md).
 - **Load tested.** `scripts/load_test.py` found the fleet summary endpoint
   taking 1.1s under load (an N+1 query plus a new database connection per
-  query). After the fix: 3.8× the throughput, summary p50 down to 207ms.
+  query). After fixing that and running the API as 4 processes in Docker:
+  82 → 529 requests/second, summary p50 1129ms → 95ms, zero errors.
   Full results in [`docs/load-test.md`](docs/load-test.md).
 
 ## Running locally
 
 ### Prerequisites
-- Python 3.11+
-- Node.js 20+ (dashboard only)
-- Docker Desktop (for Postgres + Redis)
+- Docker Desktop
+- Node.js 20+ (for the dashboard)
+- Python 3.11+ (only to run services outside Docker, or the test scripts)
 
-### 1. Start Postgres and Redis
+### Option A: everything in Docker (recommended)
 
 ```bash
-docker compose up -d
+docker compose up --build
 ```
 
-### 2. Install Python dependencies
+That starts Postgres, Redis, the simulator (:5001), the API (:5000,
+gunicorn with 4 processes) and 2 workers, each waiting for what it depends
+on to be healthy. More workers: `docker compose up --build --scale worker=4`.
+A bigger simulated fleet: set `SIM_SWITCHES=10` and `SIM_PDUS=10` in the
+environment first. Stop with `docker compose down` (add `-v` to also wipe
+the database).
+
+Then open the dashboard (a desktop app, so it runs outside Docker):
+
+```bash
+cd dashboard && npm install && npm run app
+```
+
+### Option B: run the Python services yourself
+
+Useful while changing the backend code. Start only Postgres and Redis in
+Docker:
+
+```bash
+docker compose up -d postgres redis
+```
+
+Install dependencies:
 
 ```bash
 python -m venv .venv
@@ -135,14 +188,19 @@ python -m venv .venv
 pip install -r orchestrator/requirements.txt
 ```
 
-### 3. Start the services (one terminal each)
+Start each service in its own terminal:
 
 ```bash
 cd simulator && python fake_server.py      # devices on :5001
-cd orchestrator && python app.py           # API on :5000
+cd orchestrator && python app.py           # API on :5000 (Flask dev server)
 cd orchestrator && python worker.py        # start a second one to see jobs spread out
 cd dashboard && npm install && npm run app # dashboard (Electron desktop app)
 ```
+
+On Windows, `start-all.ps1` does this for the backend in separate windows
+(edit `$root` at the top to point at your checkout first).
+
+### Dashboard development
 
 `npm run app` builds the dashboard and opens it in Electron. While working
 on the UI, run `npm run dev` in one terminal and `npm run app:dev` in
@@ -150,17 +208,28 @@ another: Electron then loads the Vite dev server, so changes appear
 instantly. The same UI also works in a browser at http://localhost:5173
 while `npm run dev` is running.
 
-Logs are JSON lines, which suit log tooling but are hard to read in a
-terminal. For local work, set `LOG_FORMAT=text` (PowerShell:
-`$env:LOG_FORMAT="text"`) before starting the API and workers.
+The dashboard signs in with a username and password and uses the
+session's role: operators can power-cycle, reset, and upgrade devices;
+viewers can only look. It never holds an API key. Pages refresh every
+2-3 seconds, so upgrades and outages show up as they happen.
 
-On Windows, `start-all.ps1` opens the backend services in separate windows
-(edit `$root` at the top to point at your checkout first).
+It talks to `http://localhost:5000` by default. To point it at an API
+elsewhere (e.g. a deployed one), build with
+`VITE_API_URL=https://your-api.example.com npm run app`.
+
+### Logs
+
+Logs are JSON lines, which suit log tooling but are hard to read in a
+terminal. For readable output set `LOG_FORMAT=text` (PowerShell:
+`$env:LOG_FORMAT="text"`) before starting the API and workers, or before
+`docker compose up`. In Docker, follow them with
+`docker compose logs -f api worker`.
 
 ### 4. Try it
 
 Log in to the dashboard with `operator` /
-`operator123` (can act) or `viewer` / `viewer123` (read-only).
+`operator123` (can act) or `viewer` / `viewer123` (read-only). Open a
+device to upgrade its firmware and watch the job run.
 
 Or call the API directly with a dev API key:
 
@@ -170,11 +239,18 @@ curl -X POST -H "X-API-Key: dev-operator-key" -H "Content-Type: application/json
 curl -H "X-API-Key: dev-operator-key" http://localhost:5000/jobs/<job_id>
 ```
 
-Make devices flaky to watch retries and the circuit breaker kick in:
+Make devices misbehave to watch retries and the circuit breaker kick in.
+The simulator can inject 503 errors, timeouts, dropped connections, and
+429 rate limiting, or take a device down entirely:
 
 ```bash
-curl -X POST -H "Content-Type: application/json" -d "{\"fail_rate\": 0.3}" http://localhost:5001/chaos
+curl -X POST -H "Content-Type: application/json" -d "{\"fail_rate\": 0.1, \"timeout_rate\": 0.05, \"disconnect_rate\": 0.05, \"rate_limit_rate\": 0.1}" http://localhost:5001/chaos
+curl -X POST -H "Content-Type: application/json" -d "{\"down_devices\": [\"pdu-1\"]}" http://localhost:5001/chaos
+curl http://localhost:5001/chaos
 ```
+
+The last command shows the current settings and how often each fault has
+fired. Set the rates back to 0 and `down_devices` to `[]` to stop.
 
 To see crash recovery, run two workers, start a firmware upgrade, and
 close the window of the worker that picked it up while the job is
@@ -193,6 +269,7 @@ an `X-Session-Token` header holding a token from `/login`.
 |---|---|---|---|
 | GET | `/health` | none | Liveness check |
 | POST | `/login` | none | Exchange username/password for a session token |
+| POST | `/logout` | none | End the session in `X-Session-Token` |
 | GET | `/devices` | viewer | List devices |
 | GET | `/devices/summary` | viewer | Every device's status, latest job, and circuit state (`closed` / `open` / `half_open`) |
 | GET | `/devices/<id>/status` | viewer | One device's status (cached 5s) |
@@ -200,6 +277,7 @@ an `X-Session-Token` header holding a token from `/login`.
 | POST | `/devices/batch/power` | operator | `{"device_ids": [...], "power": ...}`, reports per-device results |
 | POST | `/devices/<id>/reset` | operator | Reset a device |
 | POST | `/devices/<id>/firmware` | operator | `{"target_version": ...}`, returns `202` with a job |
+| GET | `/devices/<id>/jobs` | viewer | A device's recent jobs, newest first (`?limit=`, default 10) |
 | GET | `/jobs/<job_id>` | viewer | Job status |
 | GET | `/audit-log` | viewer | Audit trail, filter with `?device_id=` |
 | GET | `/metrics` | viewer | Prometheus metrics |
@@ -207,6 +285,20 @@ an `X-Session-Token` header holding a token from `/login`.
 
 To scrape `/metrics` from Prometheus, send the key as a header in the
 scrape config (`http_headers`, Prometheus 2.54+).
+
+## Resilience testing
+
+With Postgres, Redis, the simulator (ideally `SIM_SWITCHES=10 SIM_PDUS=10`)
+and the API running, and no workers (the script starts its own so it can
+kill one):
+
+```bash
+python scripts/resilience_test.py --jobs 250 --workers 8
+```
+
+It prints what was injected, how the system responded, and PASS/FAIL for
+each guarantee, and exits non-zero if any failed. Fault rates, outage
+length and worker count are flags (`--help`).
 
 ## Load testing
 
@@ -224,7 +316,7 @@ results.
 
 ## Tests
 
-Postgres and Redis must be running (`docker compose up -d`).
+Postgres and Redis must be running (`docker compose up -d postgres redis`, or the full stack).
 
 ```bash
 pytest tests/ -v
@@ -253,6 +345,7 @@ simulator over HTTP, not mocks.
 | `LOG_FORMAT` | `json` | `json`, or `text` for readable local output |
 | `LOG_LEVEL` | `INFO` | Minimum log level |
 | `SIM_SWITCHES` / `SIM_PDUS` | `1` / `1` | Simulator fleet size |
+| `CHAOS_FAIL_RATE`, `CHAOS_TIMEOUT_RATE`, `CHAOS_DISCONNECT_RATE`, `CHAOS_RATE_LIMIT_RATE` | `0` | Simulator fault rates at startup (also settable via `/chaos`) |
 | `DASHBOARD_ORIGINS` | `http://localhost:5173,app://dashboard` | Origins allowed to call the API (browser dev server, Electron app) |
 
 ## Roadmap

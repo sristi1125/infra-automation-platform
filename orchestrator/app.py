@@ -26,6 +26,7 @@ the Electron app), so the React app can call this API even though it's
 served from a different origin.
 """
 
+import hmac
 import logging
 import os
 import re
@@ -33,7 +34,7 @@ import time
 import uuid
 from flask import Flask, Response, g, jsonify, request
 from flask_cors import CORS
-from device_client import SimulatorDeviceClient, DeviceClientError
+from device_client import SimulatorDeviceClient, DeviceClientError, CircuitOpenError, RateLimitedError
 from circuit_breaker import circuit_breaker
 import jobs
 import audit
@@ -100,6 +101,25 @@ device_client = SimulatorDeviceClient(
 
 
 
+def device_error_response(e):
+    """Turn a device failure into the right HTTP response. Being throttled
+    or having the circuit open is the system protecting a device, not a
+    server error, so callers get 429/503 with a Retry-After hint instead
+    of 502, and dashboards and retry logic can tell them apart."""
+    resp = jsonify({"error": str(e)})
+    if isinstance(e, RateLimitedError) or e.status_code == 429:
+        resp.status_code = 429
+        resp.headers["Retry-After"] = "1"
+    elif isinstance(e, CircuitOpenError):
+        resp.status_code = 503
+        resp.headers["Retry-After"] = str(int(circuit_breaker.cooldown_seconds))
+    elif e.status_code in (400, 404, 409):
+        resp.status_code = e.status_code   # the device rejected the request itself
+    else:
+        resp.status_code = 502             # the device failed, even after retries
+    return resp
+
+
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok", "service": "orchestrator"})
@@ -119,11 +139,23 @@ def login():
 
     from auth import USERS, create_session
     user = USERS.get(username)
-    if user is None or user["password"] != password:
+    # compare_digest takes the same time whether the first or last
+    # character differs, so response timing doesn't leak the password.
+    if user is None or not hmac.compare_digest(str(user["password"]), str(password)):
         return jsonify({"error": "invalid username or password"}), 401
 
     token = create_session(redis_conn, username, user["role"])
     return jsonify({"token": token, "role": user["role"], "username": username})
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    """Ends the caller's session immediately, rather than leaving the
+    token valid until it expires."""
+    token = request.headers.get("X-Session-Token")
+    if token:
+        redis_conn.delete(f"session:{token}")
+    return jsonify({"status": "logged out"})
 
 
 @app.route("/devices", methods=["GET"])
@@ -132,7 +164,7 @@ def list_devices():
     try:
         devices = device_client.list_devices()
     except DeviceClientError as e:
-        return jsonify({"error": str(e)}), 502
+        return device_error_response(e)
     return jsonify(devices)
 
 
@@ -142,8 +174,7 @@ def get_device_status(device_id):
     try:
         status = device_client.get_status(device_id)
     except DeviceClientError as e:
-        code = e.status_code if e.status_code in (404,) else 502
-        return jsonify({"error": str(e)}), code
+        return device_error_response(e)
     return jsonify(status)
 
 
@@ -162,8 +193,7 @@ def set_device_power(device_id):
         result = device_client.set_power(device_id, power)
     except DeviceClientError as e:
         audit.log_action(request.actor, "set_power", device_id, {"power": power}, result="failed")
-        code = e.status_code if e.status_code in (404,) else 502
-        return jsonify({"error": str(e)}), code
+        return device_error_response(e)
 
     audit.log_action(request.actor, "set_power", device_id, {"power": power}, result="success")
     return jsonify(result)
@@ -213,8 +243,7 @@ def reset_device(device_id):
         result = device_client.reset(device_id)
     except DeviceClientError as e:
         audit.log_action(request.actor, "reset", device_id, result="failed")
-        code = e.status_code if e.status_code in (404,) else 502
-        return jsonify({"error": str(e)}), code
+        return device_error_response(e)
 
     audit.log_action(request.actor, "reset", device_id, result="success")
     return jsonify(result)
@@ -250,8 +279,7 @@ def upgrade_firmware(device_id):
     except DeviceClientError as e:
         jobs.delete_job(job["id"])  # never started - release the claim
         audit.log_action(request.actor, "firmware_upgrade", device_id, {"target_version": target_version}, result="failed")
-        code = e.status_code if e.status_code in (404, 409) else 502
-        return jsonify({"error": str(e)}), code
+        return device_error_response(e)
 
     # Instead of starting our own thread, hand this off to the Redis
     # queue - a separate worker process will pick it up and run it.
@@ -266,6 +294,17 @@ def upgrade_firmware(device_id):
 
     audit.log_action(request.actor, "firmware_upgrade", device_id, {"target_version": target_version, "job_id": job["id"]}, result="started")
     return jsonify(job), 202
+
+
+@app.route("/devices/<device_id>/jobs", methods=["GET"])
+@require_role("viewer")
+def device_jobs(device_id):
+    """A device's most recent jobs, newest first (?limit=, default 10, max 100)."""
+    try:
+        limit = min(max(int(request.args.get("limit", 10)), 1), 100)
+    except ValueError:
+        return jsonify({"error": "limit must be a number"}), 400
+    return jsonify(jobs.list_jobs(device_id=device_id, limit=limit))
 
 
 @app.route("/jobs/<job_id>", methods=["GET"])
@@ -286,7 +325,7 @@ def devices_summary():
     try:
         devices = device_client.list_devices()
     except DeviceClientError as e:
-        return jsonify({"error": str(e)}), 502
+        return device_error_response(e)
 
     # One query and one Redis round trip for the whole fleet, not one of
     # each per device (this endpoint was the slowest under load).
@@ -359,9 +398,10 @@ def metrics_summary():
         by_route[f"{lb['method']} {lb['route']}"] = {"requests": int(hist["count"]), **_latency(hist)}
 
     device_counts = metrics.read_counter("device_requests_total")
-    outcomes = {"ok": 0, "rejected": 0, "error": 0}
+    outcomes = {"ok": 0, "rejected": 0, "throttled": 0, "error": 0}
     for k, v in device_counts.items():
-        outcomes[labels(k)["outcome"]] += v
+        outcome = labels(k)["outcome"]
+        outcomes[outcome] = outcomes.get(outcome, 0) + v
     device_calls = sum(outcomes.values())
     blocked = {"rate_limited": 0, "circuit_open": 0}
     for k, v in metrics.read_counter("device_calls_blocked_total").items():
@@ -387,6 +427,7 @@ def metrics_summary():
             "calls": int(device_calls),
             "ok": int(outcomes["ok"]),
             "rejected": int(outcomes["rejected"]),
+            "throttled": int(outcomes["throttled"]),
             "errors": int(outcomes["error"]),
             "error_rate": _ratio(outcomes["error"], device_calls),
             "retries": int(sum(metrics.read_counter("device_retries_total").values())),
@@ -395,6 +436,7 @@ def metrics_summary():
                 metrics.merge_histograms(metrics.read_histogram("device_request_duration_seconds").values())
             ),
             "circuits": circuit_breaker.all_states(),
+            "circuits_opened": int(sum(metrics.read_counter("circuit_opened_total").values())),
         },
         "status_cache": {
             "hits": int(cache["hit"]),

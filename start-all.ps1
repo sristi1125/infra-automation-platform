@@ -4,8 +4,8 @@
 
 $root = "C:\Users\dhung\OneDrive\Desktop\infra-automation (1)\infra-automation"
 
-Write-Host "Starting Postgres and Redis (Docker)..."
-docker compose up -d
+Write-Host "Starting Postgres and Redis (Docker)... (to run everything in Docker instead: docker compose up --build)"
+docker compose up -d postgres redis
 Start-Sleep -Seconds 2
 
 Write-Host "Opening simulator..."

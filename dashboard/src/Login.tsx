@@ -1,7 +1,6 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
-
-const API_URL = "http://localhost:5000";
+import { Navigate, useNavigate } from "react-router-dom";
+import { api, getSession, saveSession, type Session } from "./api";
 
 function Login() {
   const [username, setUsername] = useState("");
@@ -10,30 +9,24 @@ function Login() {
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
 
-  const handleSubmit = (e: React.FormEvent) => {
+  if (getSession()) {
+    return <Navigate to="/" replace />;
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setLoading(true);
-
-    fetch(`${API_URL}/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password }),
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error("Incorrect username or password");
-        return res.json();
-      })
-      .then((data: { token: string; role: string; username: string }) => {
-        sessionStorage.setItem("sessionToken", data.token);
-        sessionStorage.setItem("role", data.role);
-        sessionStorage.setItem("username", data.username);
-        navigate("/");
-      })
-      .catch((err) => {
-        setError(err.message);
-        setLoading(false);
-      });
+    try {
+      const session = await api<Session>("/login", { method: "POST", body: { username, password } });
+      saveSession(session);
+      navigate("/");
+    } catch (err) {
+      setError(err instanceof Error && "status" in err && err.status === 401
+        ? "Incorrect username or password"
+        : "Can't reach the orchestrator API. Is it running?");
+      setLoading(false);
+    }
   };
 
   return (

@@ -5,3 +5,4 @@ psycopg2-binary==2.9.12
 rq==2.11.0
 redis==8.1.0
 flask-cors==6.0.5
+gunicorn==23.0.0

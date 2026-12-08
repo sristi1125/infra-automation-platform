@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-
-const API_URL = "http://localhost:5000";
-const API_KEY = "dev-viewer-key";
+import { api } from "./api";
+import { usePolling } from "./usePolling";
+import { AccountBar, StatusBadge } from "./ui";
+import { jobLabel, jobTone, type Job } from "./jobs";
 
 interface Device {
   id: string;
@@ -12,27 +13,6 @@ interface Device {
   health: string;
   firmware_version: string;
   firmware_status: string;
-}
-
-interface Job {
-  id: string;
-  action: string;
-  status: string;
-  params: Record<string, unknown>;
-  attempts: number;
-  max_attempts: number;
-  run_after: string | null;
-  error: string | null;
-}
-
-function jobLabel(job: Job): string {
-  if (job.status === "pending" && job.run_after) {
-    return `retrying · ${job.attempts}/${job.max_attempts}`;
-  }
-  if (job.attempts > 1 && (job.status === "pending" || job.status === "running")) {
-    return `${job.status} · ${job.attempts}/${job.max_attempts}`;
-  }
-  return job.status;
 }
 
 interface DeviceSummaryEntry {
@@ -47,46 +27,37 @@ const CIRCUIT_LABELS: Record<DeviceSummaryEntry["circuit"], string> = {
   half_open: "testing",
 };
 
-function StatusBadge({ label, tone }: { label: string; tone: "good" | "bad" | "neutral" }) {
-  return <span className={`badge badge-${tone}`}>{label}</span>;
-}
+const UPGRADING = ["updating", "verifying"];
 
 function FleetOverview() {
-  const [devices, setDevices] = useState<DeviceSummaryEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [devices, setDevices] = useState<DeviceSummaryEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const navigate = useNavigate();
 
-  useEffect(() => {
-    fetch(`${API_URL}/devices/summary`, {
-      headers: { "X-API-Key": API_KEY },
-    })
-      .then((res) => {
-        if (!res.ok) {
-          throw new Error(`Request failed: ${res.status}`);
-        }
-        return res.json();
-      })
-      .then((data: DeviceSummaryEntry[]) => {
-        setDevices(data);
-        setLoading(false);
-      })
-      .catch((err) => {
-        setError(err.message);
-        setLoading(false);
-      });
-  }, []);
+  usePolling(async () => {
+    try {
+      setDevices(await api<DeviceSummaryEntry[]>("/devices/summary"));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, 2000);
 
-  if (loading) {
-    return <div className="app"><p className="status-text">Loading devices...</p></div>;
+  if (!devices) {
+    return (
+      <div className="app">
+        <p className={`status-text ${error ? "error-text" : ""}`}>{error ?? "Loading devices..."}</p>
+      </div>
+    );
   }
 
-  if (error) {
-    return <div className="app"><p className="status-text error-text">Error: {error}</p></div>;
-  }
+  const upgrading = devices.filter((e) => UPGRADING.includes(e.device.firmware_status)).length;
+  const activeJobs = devices.filter((e) => e.latest_job && ["pending", "running"].includes(e.latest_job.status)).length;
+  const paused = devices.filter((e) => e.circuit !== "closed").length;
 
   return (
     <div className="app">
+      <AccountBar />
       <header className="page-header">
         <div className="header-top">
           <h1>Fleet Overview</h1>
@@ -94,14 +65,19 @@ function FleetOverview() {
             View Audit Log →
           </button>
         </div>
-        <p className="subtitle">{devices.length} devices</p>
+        <p className="subtitle">
+          {devices.length} devices · {activeJobs} active {activeJobs === 1 ? "job" : "jobs"} · {upgrading} upgrading
+          {paused > 0 && <span className="subtitle-alert"> · {paused} paused</span>}
+          <span className="live-dot" title="Refreshes every 2 seconds" />
+        </p>
+        {error && <p className="inline-error">Lost connection to the API ({error}); retrying…</p>}
       </header>
 
       <div className="device-grid">
         {devices.map((entry) => (
           <div
             key={entry.device.id}
-            className="device-card"
+            className={`device-card ${entry.circuit === "open" ? "device-card-paused" : ""}`}
             onClick={() => navigate(`/devices/${entry.device.id}`)}
             style={{ cursor: "pointer" }}
           >
@@ -125,7 +101,11 @@ function FleetOverview() {
               </div>
               <div className="detail-row">
                 <span className="detail-label">Firmware</span>
-                <span className="detail-value">{entry.device.firmware_version}</span>
+                {UPGRADING.includes(entry.device.firmware_status) ? (
+                  <StatusBadge label={`${entry.device.firmware_status}…`} tone="busy" />
+                ) : (
+                  <span className="detail-value">{entry.device.firmware_version}</span>
+                )}
               </div>
               {entry.circuit !== "closed" && (
                 <div
@@ -142,10 +122,7 @@ function FleetOverview() {
               {entry.latest_job && (
                 <div className="detail-row" title={entry.latest_job.error ?? undefined}>
                   <span className="detail-label">Last job</span>
-                  <StatusBadge
-                    label={jobLabel(entry.latest_job)}
-                    tone={entry.latest_job.status === "succeeded" ? "good" : entry.latest_job.status === "failed" ? "bad" : "neutral"}
-                  />
+                  <StatusBadge label={jobLabel(entry.latest_job)} tone={jobTone(entry.latest_job.status)} />
                 </div>
               )}
             </div>

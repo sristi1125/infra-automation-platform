@@ -1,4 +1,27 @@
-version: "3.9"
+# The whole system with one command:
+#
+#   docker compose up --build
+#
+# API on http://localhost:5000, simulator on http://localhost:5001.
+# Two workers by default; run more with:
+#
+#   docker compose up --build --scale worker=4
+#
+# The dashboard is a desktop app (Electron) and runs on your machine:
+# cd dashboard && npm install && npm run app
+#
+# Postgres and Redis only (to run the Python services yourself):
+#
+#   docker compose up -d postgres redis
+
+x-orchestrator-env: &orchestrator-env
+  POSTGRES_HOST: postgres
+  POSTGRES_DB: infra_automation
+  POSTGRES_USER: infra
+  POSTGRES_PASSWORD: infra_dev_password
+  REDIS_HOST: redis
+  SIMULATOR_URL: http://simulator:5001
+  LOG_FORMAT: ${LOG_FORMAT:-json}
 
 services:
   postgres:
@@ -30,6 +53,47 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  simulator:
+    build: ./simulator
+    restart: unless-stopped
+    environment:
+      SIM_SWITCHES: ${SIM_SWITCHES:-1}
+      SIM_PDUS: ${SIM_PDUS:-1}
+    ports:
+      - "5001:5001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5001/healthz')"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: ./orchestrator
+    restart: unless-stopped
+    environment: *orchestrator-env
+    ports:
+      - "5000:5000"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      simulator: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build: ./orchestrator
+    command: ["python", "worker.py"]
+    restart: unless-stopped
+    environment: *orchestrator-env
+    deploy:
+      replicas: 2
+    depends_on:
+      # The API creates the tables on startup; workers wait for it.
+      api: { condition: service_healthy }
 
 volumes:
   postgres_data:

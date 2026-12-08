@@ -530,3 +530,78 @@ def test_cors_allows_dashboard_origins(orchestrator_client, origin):
 def test_cors_rejects_other_origins(orchestrator_client):
     resp = orchestrator_client.get("/health", headers={"Origin": "https://evil.example"})
     assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+# --- Device errors map to meaningful HTTP statuses ------------------------------
+
+
+def test_rate_limited_device_call_returns_429_not_502(orchestrator_client, monkeypatch):
+    import device_client as dc
+    monkeypatch.setattr(dc, "rate_limiter_allow", lambda device_id: False)
+    resp = orchestrator_client.get("/devices/switch-1/status")
+    assert resp.status_code == 429
+    assert resp.headers["Retry-After"] == "1"
+
+
+def test_open_circuit_returns_503_with_retry_after(orchestrator_client):
+    from circuit_breaker import circuit_breaker
+    for _ in range(circuit_breaker.failure_threshold):
+        circuit_breaker.record_failure("pdu-1")
+    resp = orchestrator_client.post("/devices/pdu-1/reset")
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == str(int(circuit_breaker.cooldown_seconds))
+
+
+def test_failing_device_returns_502(orchestrator_client, monkeypatch):
+    import app as orchestrator_app
+    from device_client import DeviceClientError
+
+    def unreachable(*a, **k):
+        raise DeviceClientError("could not reach device")
+    monkeypatch.setattr(orchestrator_app.device_client, "reset", unreachable)
+    assert orchestrator_client.post("/devices/pdu-1/reset").status_code == 502
+
+
+# --- Dashboard support: login sessions, logout, device job history ---------------
+
+
+def _login(client, username="operator", password="operator123"):
+    return client._client.post("/login", json={"username": username, "password": password})
+
+
+def test_session_token_from_login_authorizes_requests(orchestrator_client):
+    token = _login(orchestrator_client).get_json()["token"]
+    resp = orchestrator_client._client.get("/devices", headers={"X-Session-Token": token})
+    assert resp.status_code == 200
+
+
+def test_wrong_password_rejected(orchestrator_client):
+    assert _login(orchestrator_client, password="nope").status_code == 401
+
+
+def test_viewer_session_cannot_act(orchestrator_client):
+    token = _login(orchestrator_client, "viewer", "viewer123").get_json()["token"]
+    resp = orchestrator_client._client.post(
+        "/devices/pdu-1/reset", headers={"X-Session-Token": token}
+    )
+    assert resp.status_code == 403
+
+
+def test_logout_ends_the_session(orchestrator_client):
+    token = _login(orchestrator_client).get_json()["token"]
+    headers = {"X-Session-Token": token}
+    assert orchestrator_client._client.post("/logout", headers=headers).status_code == 200
+    assert orchestrator_client._client.get("/devices", headers=headers).status_code == 401
+
+
+def test_device_jobs_returns_newest_first_with_limit(orchestrator_client):
+    import jobs
+    first = jobs.create_job("pdu-1", "firmware_upgrade", {"target_version": "1"})
+    jobs.update_job(first["id"], "succeeded")
+    second = jobs.create_job("pdu-1", "firmware_upgrade", {"target_version": "2"})
+    jobs.create_job("switch-1", "firmware_upgrade", {"target_version": "3"})
+
+    data = orchestrator_client.get("/devices/pdu-1/jobs").get_json()
+    assert [j["id"] for j in data] == [second["id"], first["id"]]
+    assert len(orchestrator_client.get("/devices/pdu-1/jobs?limit=1").get_json()) == 1
+    assert orchestrator_client.get("/devices/pdu-1/jobs?limit=x").status_code == 400

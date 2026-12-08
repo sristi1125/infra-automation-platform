@@ -159,15 +159,16 @@ def get_job(job_id):
             return _row_to_dict(row)
 
 
-def list_jobs(device_id=None):
+def list_jobs(device_id=None, limit=None):
     with get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             if device_id:
                 cur.execute(
-                    "SELECT * FROM jobs WHERE device_id = %s ORDER BY created_at DESC", (device_id,)
+                    "SELECT * FROM jobs WHERE device_id = %s ORDER BY created_at DESC LIMIT %s",
+                    (device_id, limit),
                 )
             else:
-                cur.execute("SELECT * FROM jobs ORDER BY created_at DESC")
+                cur.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT %s", (limit,))
             rows = cur.fetchall()
             return [_row_to_dict(r) for r in rows]
 
